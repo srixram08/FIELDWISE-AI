@@ -1,0 +1,179 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == '71382502170.sriram@sritcbe.ac.in' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isReviewerOrAdmin() {
+      return isAdmin() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['reviewer', 'supervisor', 'admin']
+      );
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'language', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'language', 'facility', 'notificationsEnabled', 'updatedAt'])
+        && data.uid is string && data.uid == request.auth.uid && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role in ['worker', 'supervisor', 'reviewer', 'admin']
+        && data.language in ['en-US', 'ta-IN', 'hi-IN', 'ta-en', 'hi-en']
+        && (!('facility' in data) || (data.facility is string && data.facility.size() <= 180))
+        && (!('notificationsEnabled' in data) || data.notificationsEnabled is bool)
+        && data.updatedAt == request.time;
+    }
+
+    function isValidTaskPack(data) {
+      return data.keys().hasAll(['id', 'code', 'version', 'title', 'active', 'ownerId', 'payload', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'code', 'version', 'title', 'active', 'ownerId', 'payload', 'updatedAt'])
+        && isValidId(data.id)
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 40
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 20
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 200
+        && data.active is bool
+        && isValidId(data.ownerId)
+        && data.payload is map
+        && data.updatedAt == request.time;
+    }
+
+    function isValidInspectionTask(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'taskCode', 'taskPackVersion', 'workflowStatus', 'dataOrigin', 'payload', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'taskCode', 'taskPackVersion', 'workflowStatus', 'dataOrigin', 'payload', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.taskCode is string && data.taskCode.size() <= 40
+        && data.taskPackVersion is string && data.taskPackVersion.size() <= 20
+        && data.workflowStatus in ['INCOMPLETE', 'AWAITING_EVIDENCE', 'READY_FOR_EXPERT_REVIEW', 'REVIEW_REQUIRED']
+        && data.dataOrigin in ['LIVE', 'SIMULATED']
+        && data.payload is map
+        && data.updatedAt == request.time;
+    }
+
+    function isValidDossier(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'taskId', 'workflowStatus', 'payload', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'taskId', 'workflowStatus', 'payload', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && isValidId(data.taskId)
+        && data.workflowStatus in ['INCOMPLETE', 'AWAITING_EVIDENCE', 'READY_FOR_EXPERT_REVIEW', 'REVIEW_REQUIRED']
+        && data.payload is map
+        && data.updatedAt == request.time;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'actorId', 'action', 'details', 'createdAt'])
+        && data.keys().hasOnly(['id', 'actorId', 'taskId', 'action', 'details', 'createdAt'])
+        && isValidId(data.id)
+        && data.actorId is string && data.actorId == request.auth.uid
+        && (!('taskId' in data) || isValidId(data.taskId))
+        && data.action is string && data.action.size() <= 80
+        && data.details is string && data.details.size() <= 600
+        && data.createdAt == request.time;
+    }
+
+    // Bootstrapped admin directory (read-only from client)
+    match /admins/{adminUid} {
+      allow get: if isVerified() && adminUid == request.auth.uid;
+      allow list, create, update, delete: if false;
+    }
+
+    // Connection test probe path (non-PII single document read)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // User profiles (PII isolation: owner or admin only)
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (userId == request.auth.uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId) && userId == request.auth.uid
+        && isValidUser(incoming())
+        && (incoming().role == 'worker' || isAdmin());
+      allow update: if isVerified() && isValidId(userId) && isValidUser(incoming()) && (
+        (userId == request.auth.uid
+          && incoming().role == existing().role
+          && incoming().uid == existing().uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'language', 'facility', 'notificationsEnabled', 'updatedAt']))
+        || isAdmin()
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Task packs
+    match /taskPacks/{packId} {
+      allow get: if isVerified() && isValidId(packId);
+      allow list: if isVerified() && resource.data.active in [true, false];
+      allow create: if isAdmin() && isValidId(packId) && isValidTaskPack(incoming()) && incoming().ownerId == request.auth.uid;
+      allow update: if isAdmin() && isValidId(packId) && isValidTaskPack(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['version', 'title', 'active', 'payload', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(packId);
+    }
+
+    // Inspection tasks
+    match /tasks/{taskId} {
+      allow get: if isVerified() && isValidId(taskId) && (existing().ownerId == request.auth.uid || isReviewerOrAdmin());
+      allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isReviewerOrAdmin());
+      allow create: if isVerified() && isValidId(taskId) && isValidInspectionTask(incoming()) && incoming().ownerId == request.auth.uid;
+      allow update: if isVerified() && isValidId(taskId) && isValidInspectionTask(incoming())
+        && incoming().ownerId == existing().ownerId
+        && (
+          (existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['workflowStatus', 'payload', 'updatedAt']))
+          || isReviewerOrAdmin()
+        );
+      allow delete: if isAdmin() && isValidId(taskId);
+    }
+
+    // Generated Quality Dossiers
+    match /dossiers/{dossierId} {
+      allow get: if isVerified() && isValidId(dossierId) && (existing().ownerId == request.auth.uid || isReviewerOrAdmin());
+      allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isReviewerOrAdmin());
+      allow create: if isVerified() && isValidId(dossierId) && isValidDossier(incoming()) && incoming().ownerId == request.auth.uid;
+      allow update: if isReviewerOrAdmin() && isValidId(dossierId) && isValidDossier(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().taskId == existing().taskId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['workflowStatus', 'payload', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(dossierId);
+    }
+
+    // Append-only audit logs
+    match /auditLogs/{logId} {
+      allow get: if isVerified() && isValidId(logId) && (existing().actorId == request.auth.uid || isAdmin());
+      allow list: if isVerified() && (resource.data.actorId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(logId) && isValidAuditLog(incoming());
+      allow update, delete: if false;
+    }
+  }
+}

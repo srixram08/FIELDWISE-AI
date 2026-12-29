@@ -1,0 +1,6 @@
+{
+  "name": "FIELDWISE AI",
+  "description": "Voice-first, multimodal field-task verification copilot with active evidence challenges, cross-modal contradiction detection, and expert-review-ready task quality dossiers.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,100 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Authenticated user profile with role metadata.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["worker", "supervisor", "reviewer", "admin"] },
+        "language": { "type": "string", "enum": ["en-US", "ta-IN", "hi-IN", "ta-en", "hi-en"] },
+        "facility": { "type": "string", "maxLength": 180 },
+        "notificationsEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "language"]
+    },
+    "TaskPack": {
+      "title": "Task Pack",
+      "description": "Versioned organizer-defined checklist and deterministic validation rules.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "active": { "type": "boolean" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "payload": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "code", "version", "title", "active", "ownerId"]
+    },
+    "InspectionTask": {
+      "title": "Inspection Task",
+      "description": "Field inspection session owned by a worker with linked observations and evidence metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskCode": { "type": "string", "maxLength": 40 },
+        "taskPackVersion": { "type": "string", "maxLength": 20 },
+        "workflowStatus": { "type": "string", "enum": ["INCOMPLETE", "AWAITING_EVIDENCE", "READY_FOR_EXPERT_REVIEW", "REVIEW_REQUIRED"] },
+        "dataOrigin": { "type": "string", "enum": ["LIVE", "SIMULATED"] },
+        "payload": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "taskCode", "workflowStatus", "dataOrigin"]
+    },
+    "QualityDossier": {
+      "title": "Quality Dossier",
+      "description": "Immutable-by-default evidence-linked quality dossier snapshot prepared for expert review.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workflowStatus": { "type": "string", "enum": ["INCOMPLETE", "AWAITING_EVIDENCE", "READY_FOR_EXPERT_REVIEW", "REVIEW_REQUIRED"] },
+        "payload": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "taskId", "workflowStatus"]
+    },
+    "AuditLog": {
+      "title": "Audit Log Entry",
+      "description": "Append-only operational audit record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "maxLength": 80 },
+        "details": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "action", "details"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Per-user private profile settings and role metadata."
+    },
+    "/taskPacks/{packId}": {
+      "schema": { "$ref": "TaskPack" },
+      "description": "Versioned task pack definitions managed by admins."
+    },
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "InspectionTask" },
+      "description": "User inspection task sessions and verification metadata."
+    },
+    "/dossiers/{dossierId}": {
+      "schema": { "$ref": "QualityDossier" },
+      "description": "Generated Task Completion Quality Dossiers."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "AuditLog" },
+      "description": "Append-only audit trail events."
+    }
+  }
+}
