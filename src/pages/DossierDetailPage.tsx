@@ -1,15 +1,20 @@
+import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { AlertTriangle, Download, GitBranch, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Download, GitBranch, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { AppShell } from '../components/AppShell.tsx';
 import { SafeImage } from '../components/SafeImage.tsx';
 import { StatusIndicator } from '../components/StatusIndicator.tsx';
 import { useApp } from '../context/AppContext.tsx';
 import { downloadDossierPdf } from '../lib/pdfGenerator.ts';
+import { type ProvenanceVerificationResult, verifyDossierDigest } from '../shared/provenance.ts';
 
 export function DossierDetailPage() {
   const { id } = useParams();
   const { dossiers } = useApp();
   const dossier = dossiers.find((d) => d.id === id);
+  const [verification, setVerification] = useState<ProvenanceVerificationResult | null>(null);
+  const [verifying, setVerifying] = useState(false);
+  const [copied, setCopied] = useState(false);
 
   if (!dossier) {
     return (
@@ -23,6 +28,28 @@ export function DossierDetailPage() {
       </AppShell>
     );
   }
+
+  const handleVerifyIntegrity = async () => {
+    setVerifying(true);
+    try {
+      const result = await verifyDossierDigest(dossier);
+      setVerification(result);
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleCopyDigest = async () => {
+    const value = dossier.provenanceDigest || verification?.computedDigest;
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard API unavailable in restricted iframe contexts
+    }
+  };
 
   return (
     <AppShell
@@ -84,6 +111,78 @@ export function DossierDetailPage() {
         </div>
       </section>
 
+      {/* Provenance Integrity (SHA-256) */}
+      <section className="bg-white border border-[#E2E5E9] rounded-lg p-5 mb-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <ShieldCheck className="w-4 h-4 text-[#14181D] shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-[#14181D]">Provenance Integrity (SHA-256)</h3>
+              <p className="text-xs text-[#636C78] mt-0.5">
+                {dossier.provenanceDigest
+                  ? `Sealed${dossier.provenanceCanonicalAt ? ` at ${new Date(dossier.provenanceCanonicalAt).toLocaleString()}` : ''} over canonical dossier records.`
+                  : 'Legacy unsealed snapshot — no digest was recorded at generation time.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {(dossier.provenanceDigest || verification?.computedDigest) && (
+              <button
+                type="button"
+                onClick={() => void handleCopyDigest()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#2F353D] bg-white border border-[#CFD4DC] rounded-md hover:bg-[#EEF0F2]"
+              >
+                {copied ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copied ? 'Copied' : 'Copy Hash'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={verifying}
+              onClick={() => void handleVerifyIntegrity()}
+              className="px-3 py-1.5 text-xs font-medium text-white bg-[#14181D] rounded-md hover:bg-[#2F353D] disabled:opacity-60"
+            >
+              {verifying ? 'Verifying…' : 'Verify Integrity'}
+            </button>
+          </div>
+        </div>
+
+        {(dossier.provenanceDigest || verification) && (
+          <div className="mt-3 p-3 bg-[#F6F7F8] border border-[#E2E5E9] rounded text-[11px] font-mono text-[#2F353D] break-all space-y-1">
+            {dossier.provenanceDigest && (
+              <div>
+                <span className="text-[#636C78]">Recorded: </span>
+                {dossier.provenanceDigest}
+              </div>
+            )}
+            {verification && (
+              <>
+                <div>
+                  <span className="text-[#636C78]">Computed: </span>
+                  {verification.computedDigest}
+                </div>
+                <div
+                  className={`font-semibold pt-1 ${
+                    verification.status === 'VERIFIED'
+                      ? 'text-emerald-700'
+                      : verification.status === 'MODIFIED'
+                        ? 'text-red-700'
+                        : 'text-amber-700'
+                  }`}
+                >
+                  Status: {verification.status}
+                  {verification.status === 'VERIFIED'
+                    ? ' — Canonical payload matches recorded SHA-256 seal.'
+                    : verification.status === 'MODIFIED'
+                      ? ' — Record differs from the originally sealed digest.'
+                      : ' — Computed live fingerprint for an unsealed legacy dossier.'}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* Checklist Evaluations & Uncertainty Ledger */}
       <section className="bg-white border border-[#E2E5E9] rounded-lg overflow-hidden mb-6">
         <div className="px-6 py-4 border-b border-[#E2E5E9] bg-[#FAFAFB] text-sm font-semibold text-[#14181D]">
@@ -132,6 +231,7 @@ export function DossierDetailPage() {
                 <div className="text-[#464E59]">{ev.filename}</div>
                 <div className="text-[11px] font-mono text-[#636C78]">
                   {ev.qualityAssessment.blurStatus} · {ev.qualityAssessment.lighting}
+                  {ev.contentSha256 ? ` · SHA256:${ev.contentSha256.slice(0, 8)}` : ''}
                 </div>
               </div>
             </div>

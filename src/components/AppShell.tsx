@@ -13,6 +13,7 @@ import {
   Menu,
   Settings,
   ShieldCheck,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
@@ -25,11 +26,11 @@ interface AppShellProps {
   children: React.ReactNode;
 }
 
-const NAV_ITEMS = [
+const BASE_NAV_ITEMS = [
   { to: '/dashboard', label: 'Command Center', icon: LayoutDashboard },
   { to: '/tasks', label: 'Field Tasks', icon: ClipboardCheck },
   { to: '/evidence', label: 'Evidence Library', icon: FolderOpen },
-  { to: '/evidence-graph/TASK-2026-101', label: 'Evidence Graph', icon: GitBranch, matchPrefix: '/evidence-graph' },
+  { to: '/evidence-graph', label: 'Evidence Graph', icon: GitBranch, matchPrefix: '/evidence-graph' },
   { to: '/dossiers', label: 'Quality Dossiers', icon: FileCheck2 },
   { to: '/review', label: 'Reviewer Workspace', icon: ShieldCheck },
   { to: '/task-packs', label: 'Task Packs', icon: Layers },
@@ -41,8 +42,27 @@ const NAV_ITEMS = [
 export function AppShell({ title, breadcrumb, actions, children }: AppShellProps) {
   const location = useLocation();
   const navigate = useNavigate();
-  const { user, isDemoMode, switchDemoRole, logout } = useApp();
+  const {
+    user,
+    tasks,
+    isDemoMode,
+    syncError,
+    clearSyncError,
+    isOnline,
+    offlineQueueCount,
+    syncingOfflineQueue,
+    syncOfflineQueue,
+    switchDemoRole,
+    logout,
+  } = useApp();
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  const defaultGraphTaskId = tasks.find((t) => t.id === 'TASK-2026-101')?.id || tasks[0]?.id;
+  const navItems = BASE_NAV_ITEMS.map((item) =>
+    item.matchPrefix === '/evidence-graph'
+      ? { ...item, to: defaultGraphTaskId ? `/evidence-graph/${defaultGraphTaskId}` : '/tasks' }
+      : item
+  );
 
   const handleLogout = async () => {
     await logout();
@@ -66,7 +86,7 @@ export function AppShell({ title, breadcrumb, actions, children }: AppShellProps
       </div>
 
       <nav className="flex-1 overflow-y-auto py-3 px-3 space-y-0.5">
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const isActive = item.matchPrefix
             ? location.pathname.startsWith(item.matchPrefix)
             : location.pathname === item.to || location.pathname.startsWith(item.to + '/');
@@ -171,6 +191,41 @@ export function AppShell({ title, breadcrumb, actions, children }: AppShellProps
         </header>
 
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1440px] w-full mx-auto">
+          {(!isOnline || offlineQueueCount > 0) && (
+            <div className="mb-4 px-4 py-2.5 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+              <span className="inline-flex items-center gap-2">
+                <WifiOff className="w-3.5 h-3.5 shrink-0 text-amber-700" />
+                <span>
+                  {!isOnline ? 'Offline mode active.' : 'Connection restored.'}{' '}
+                  {offlineQueueCount > 0
+                    ? `${offlineQueueCount} queued field capture${offlineQueueCount === 1 ? '' : 's'} preserved locally.`
+                    : 'New captures will queue locally until reconnected.'}
+                </span>
+              </span>
+              {isOnline && offlineQueueCount > 0 && (
+                <button
+                  type="button"
+                  disabled={syncingOfflineQueue}
+                  onClick={() => void syncOfflineQueue()}
+                  className="px-2.5 py-1 bg-amber-900 text-white rounded text-[11px] font-medium hover:bg-amber-800 disabled:opacity-60 whitespace-nowrap"
+                >
+                  {syncingOfflineQueue ? 'Syncing…' : 'Sync Queue'}
+                </button>
+              )}
+            </div>
+          )}
+          {syncError && (
+            <div className="mb-4 px-4 py-2.5 bg-red-50 border border-red-200 rounded-md text-xs text-red-800 flex items-center justify-between gap-3">
+              <span>{syncError}</span>
+              <button
+                type="button"
+                onClick={clearSyncError}
+                className="text-red-700 hover:text-red-900 font-medium whitespace-nowrap shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           {children}
         </main>
       </div>

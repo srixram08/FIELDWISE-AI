@@ -10,18 +10,22 @@ export function SettingsPage() {
   const [facility, setFacility] = useState(user?.facility || '');
   const [language, setLanguage] = useState<SupportedLanguage>(user?.language || 'en-US');
   const [notifications, setNotifications] = useState(Boolean(user?.notificationsEnabled));
-  const [savedMsg, setSavedMsg] = useState('');
+  const [savedMsg, setSavedMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    await updateUserProfile({
+    const res = await updateUserProfile({
       displayName: displayName.trim() || user?.displayName,
       facility: facility.trim() || user?.facility,
       language,
       notificationsEnabled: notifications,
     });
-    setSavedMsg('Profile preferences saved.');
-    setTimeout(() => setSavedMsg(''), 3000);
+    if (res.ok) {
+      setSavedMsg({ kind: 'ok', text: 'Profile preferences saved.' });
+      setTimeout(() => setSavedMsg(null), 3000);
+    } else {
+      setSavedMsg({ kind: 'err', text: res.error || 'Could not save preferences.' });
+    }
   };
 
   return (
@@ -56,7 +60,11 @@ export function SettingsPage() {
               <input type="checkbox" checked={notifications} onChange={(e) => setNotifications(e.target.checked)} className="rounded" />
               <span>Notify when evidence challenges or cross-modal conflicts are raised</span>
             </label>
-            {savedMsg && <p className="text-xs text-emerald-700 font-medium">{savedMsg}</p>}
+            {savedMsg && (
+              <p className={`text-xs font-medium ${savedMsg.kind === 'err' ? 'text-red-700' : 'text-emerald-700'}`}>
+                {savedMsg.text}
+              </p>
+            )}
             <button type="submit" className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#14181D] rounded-md hover:bg-[#2F353D]">
               <Save className="w-3.5 h-3.5" />
               <span>Save Preferences</span>

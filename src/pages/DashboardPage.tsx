@@ -121,13 +121,13 @@ export function DashboardPage() {
 
       {/* Charts Row */}
       <section className="mt-6 grid lg:grid-cols-2 gap-6">
-        <div className="bg-white border border-[#E2E5E9] rounded-lg p-5">
+        <div className="min-w-0 bg-white border border-[#E2E5E9] rounded-lg p-5">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-sm font-semibold text-[#14181D]">Task Workflow Distribution</h2>
             <span className="text-xs font-mono text-[#636C78] tabular-nums">{totalTasks} total</span>
           </div>
-          <div className="h-56">
-            <ResponsiveContainer width="100%" height="100%">
+          <div className="h-56 min-w-0">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} debounce={50}>
               <PieChart>
                 <Pie
                   data={statusDistribution}
@@ -158,13 +158,13 @@ export function DashboardPage() {
           </div>
         </div>
 
-        <div className="bg-white border border-[#E2E5E9] rounded-lg p-5">
+        <div className="min-w-0 bg-white border border-[#E2E5E9] rounded-lg p-5">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-sm font-semibold text-[#14181D]">Evidence Quality Distribution</h2>
             <span className="text-xs font-mono text-[#636C78] tabular-nums">{allEvidence.length} uploads</span>
           </div>
-          <div className="h-56">
-            <ResponsiveContainer width="100%" height="100%">
+          <div className="h-56 min-w-0">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} debounce={50}>
               <BarChart data={evidenceQuality} margin={{ top: 8, right: 16, left: -12, bottom: 4 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#E2E5E9" vertical={false} />
                 <XAxis dataKey="quality" tick={{ fontSize: 12, fill: '#464E59' }} axisLine={{ stroke: '#E2E5E9' }} tickLine={false} />

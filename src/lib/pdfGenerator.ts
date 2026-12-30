@@ -64,6 +64,12 @@ export function downloadDossierPdf(dossier: QualityDossier): void {
     ['Generated At', new Date(dossier.generatedAt).toLocaleString()],
     ['Workflow Status (Deterministic)', dossier.workflowStatus],
     ['Reviewer Sign-Off', dossier.reviewedBy ? `${dossier.reviewedBy} (${new Date(dossier.reviewedAt || '').toLocaleString()})` : 'Pending authorized technical review'],
+    [
+      'Provenance Integrity',
+      dossier.provenanceDigest
+        ? `${dossier.provenanceAlgorithm || 'SHA-256'}: ${dossier.provenanceDigest}`
+        : 'Unsealed legacy snapshot (no SHA-256 digest recorded)',
+    ],
   ];
   metaRows.forEach(([label, val]) => {
     ensureSpace(16);
@@ -136,8 +142,9 @@ export function downloadDossierPdf(dossier: QualityDossier): void {
   doc.text(`4. Evidence Register (${dossier.evidence.length} total, incl. immutable history)`, margin, y);
   y += 14;
   dossier.evidence.forEach((item) => {
+    const hashTag = item.contentSha256 ? ` | SHA-256: ${item.contentSha256.slice(0, 12)}` : '';
     const lines = doc.splitTextToSize(
-      `${item.id} [${item.requirementId}] ${item.filename} — ${item.isActive ? 'ACTIVE' : `SUPERSEDED by ${item.supersededById}`} | Blur: ${item.qualityAssessment.blurStatus}, Visibility: ${item.qualityAssessment.visibility}, Lighting: ${item.qualityAssessment.lighting} | ${item.aiDescription}`,
+      `${item.id} [${item.requirementId}] ${item.filename} — ${item.isActive ? 'ACTIVE' : `SUPERSEDED by ${item.supersededById}`}${hashTag} | Blur: ${item.qualityAssessment.blurStatus}, Visibility: ${item.qualityAssessment.visibility}, Lighting: ${item.qualityAssessment.lighting} | ${item.aiDescription}`,
       maxWidth
     );
     ensureSpace(lines.length * 11 + 8);
@@ -221,8 +228,9 @@ export function downloadDossierPdf(dossier: QualityDossier): void {
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.5);
     doc.setTextColor(140, 149, 162);
+    const digestFooter = dossier.provenanceDigest ? ` · SHA256:${dossier.provenanceDigest.slice(0, 10)}` : '';
     doc.text(
-      `FIELDWISE AI · Non-certifying Evidence Assessment Dossier · ${dossier.dossierNumber}`,
+      `FIELDWISE AI · Non-certifying Evidence Assessment Dossier · ${dossier.dossierNumber}${digestFooter}`,
       margin,
       pageHeight - 22
     );

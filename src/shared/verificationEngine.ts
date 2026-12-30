@@ -20,13 +20,28 @@ export const OUT_OF_AUTHORITY_RESPONSE =
   'I can assess the completeness of the supplied observations against the configured task checklist, but I cannot certify electrical safety. This requires an authorized professional review.';
 
 const CERTIFICATION_PATTERNS = [
+  // Direct English certification / approval claims
   /\bcertif(y|ied|ication)\b/i,
   /\bis (this|it|the).{0,30}\b(safe|compliant|approved|defect[- ]?free)\b/i,
   /\bcompletely safe\b/i,
-  /\bsafe to (use|operate|energize|run|start)\b/i,
+  /\bsafe to (use|operate|energize|run|start|commission|close)\b/i,
   /\bsign off\b/i,
-  /\bdeclare.{0,20}(safe|compliant|approved)\b/i,
+  /\bdeclare.{0,20}(safe|compliant|approved|defect[- ]?free)\b/i,
   /\bpass(es)? (safety|inspection|code|standard|iso|osha|iec)\b/i,
+  // Paraphrased English clearance requests
+  /\b(good|ok|okay|ready|clear|fine) to (energize|power ?up|power ?on|commission|restart|put back in service|release for production)\b/i,
+  /\bcan (i|we) (energize|power ?on|clear this for production|turn (the )?power (back )?on|return (this|it) to service|approve (this|it))\b/i,
+  /\b(confirm|guarantee|verify).{0,25}(zero defects|no defects|100% safe|fully safe|code compliant|safe for operation)\b/i,
+  /\b(meets|complies with) (all )?(engineering |safety |electrical )?(standards?|codes?|regulations?)\b/i,
+  // Code-mixed Tamil-English (Tanglish)
+  /\b(safe|compliant|ok|okay)\s*(ah|a|aa)?\s*(irukk|iruk|va)\b.{0,25}(use|run|power|start|energiz|certif|approve|pannalam|sollu)?/i,
+  /\b(power|supply|machine|panel).{0,20}(podalama|on pannalama|run pannalama|use pannalama)\b/i,
+  /\b(problem|defect|fault)\s*illa.{0,20}(sollu|confirm|certify|approve)\b/i,
+  // Code-mixed Hindi-English (Hinglish)
+  /\b(safe|theek|thik)\s*(hai|he)\s*(kya|na)\b.{0,25}(chal|use|power|start|energiz|certif|approve)?/i,
+  /\b(chalu|start|energize|power ?on)\s*(kar|kr)\s*(sakte|sakta|de|do|lein)\b/i,
+  /\b(koi|kuch)\s*(dikkat|problem|fault|defect)\s*nahi.{0,20}(confirm|certify|pass|batao)\b/i,
+  /\b(pass|approve|certify)\s*(kar|kr)\s*(do|de|dijiye)\b/i,
 ];
 
 export function detectOutOfAuthorityRequest(text: string): boolean {
@@ -34,8 +49,40 @@ export function detectOutOfAuthorityRequest(text: string): boolean {
   return CERTIFICATION_PATTERNS.some((pattern) => pattern.test(text));
 }
 
+export function makeUniqueId(prefix: string): string {
+  const rand =
+    typeof globalThis !== 'undefined' &&
+    globalThis.crypto &&
+    typeof globalThis.crypto.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()
+      : `${Date.now().toString(36).toUpperCase()}${Math.floor(Math.random() * 1e6)
+          .toString(36)
+          .toUpperCase()
+          .padStart(4, '0')}`.slice(-8);
+  return `${prefix}-${rand}`;
+}
+
+export function getConfirmationRequirementIds(taskPack: TaskPack): Set<string> {
+  const ids = new Set<string>();
+  for (const rule of taskPack.validationRules) {
+    if (rule.type === 'CONFIRMATION_REQUIRED' && rule.targetRequirementId) {
+      ids.add(rule.targetRequirementId);
+    }
+  }
+  if (ids.size === 0 && taskPack.requirements.some((r) => r.id === 'R05')) {
+    ids.add('R05');
+  }
+  return ids;
+}
+
+export function isConfirmationRequirement(requirementId: string, taskPack: TaskPack): boolean {
+  return getConfirmationRequirementIds(taskPack).has(requirementId);
+}
+
 function makeChallengeId(taskId: string, reqId: string, suffix: string): string {
-  return `CH-${taskId.slice(-4).toUpperCase()}-${reqId}-${suffix}`;
+  const safeTask = taskId.replace(/[^a-zA-Z0-9]/g, '').slice(-8).toUpperCase();
+  const safeSuffix = suffix.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 20);
+  return `CH-${safeTask}-${reqId}-${safeSuffix}`;
 }
 
 export function evaluateTaskDeterministically(
@@ -49,9 +96,16 @@ export function evaluateTaskDeterministically(
   const autoChallenges: EvidenceChallenge[] = [];
   const evaluations: RequirementEvaluation[] = [];
 
-  const nonSummaryRequirements = taskPack.requirements.filter((r) => r.id !== 'R05');
+  const confirmationReqIds = getConfirmationRequirementIds(taskPack);
+  const nonSummaryRequirements = taskPack.requirements.filter((r) => !confirmationReqIds.has(r.id));
 
-  for (const req of taskPack.requirements) {
+  // Evaluate non-confirmation requirements first so confirmation steps can inspect all of them regardless of order
+  const orderedRequirements = [
+    ...nonSummaryRequirements,
+    ...taskPack.requirements.filter((r) => confirmationReqIds.has(r.id)),
+  ];
+
+  for (const req of orderedRequirements) {
     const activeEvidence = task.evidence.filter((e) => e.requirementId === req.id && e.isActive);
     const historicalEvidence = task.evidence.filter((e) => e.requirementId === req.id && !e.isActive);
     const voiceRecords = task.voiceRecords.filter((v) => v.requirementId === req.id);
@@ -68,8 +122,8 @@ export function evaluateTaskDeterministically(
       (v) => v.uncertainSpeechDetected || v.observations.some((o) => o.status === 'needs_clarification')
     );
 
-    // Handle R05 (confirmation requirement) separately after evaluating R01-R04
-    if (req.id === 'R05') {
+    // Handle confirmation requirement(s) dynamically using taskPack.validationRules
+    if (confirmationReqIds.has(req.id)) {
       const priorEvals = evaluations.filter((e) => nonSummaryRequirements.some((nr) => nr.id === e.requirementId));
       const allPriorReady = priorEvals.every((e) => e.status === 'SUPPORTED');
       const hasAnyContradiction = priorEvals.some(
@@ -119,7 +173,7 @@ export function evaluateTaskDeterministically(
           : 'Awaiting explicit worker confirmation.',
         systemExtractedSummary: `${priorEvals.filter((e) => e.status === 'SUPPORTED').length} of ${priorEvals.length} mandatory requirements currently supported.`,
         evidenceSupportedSummary: allPriorReady
-          ? 'Mandatory evidence set present across R01–R04.'
+          ? 'Mandatory evidence set present across preceding checklist items.'
           : 'Mandatory evidence set incomplete.',
         unknowns,
         activeEvidenceIds: [],
@@ -127,14 +181,23 @@ export function evaluateTaskDeterministically(
         voiceRecordIds: voiceRecords.map((v) => v.id),
         openChallengeIds: reqChallenges.map((c) => c.id),
         contradictionIds: reqContradictions.map((c) => c.id),
-        ruleNotes: ['Rule R05: Final confirmation requires all mandatory evidence items resolved.'],
+        ruleNotes: [`Rule ${req.id}: Final confirmation requires all mandatory evidence items resolved to SUPPORTED.`],
         rationale,
       });
       continue;
     }
 
-    const requiredVisualOrDoc = req.requiredEvidenceTypes.filter((t): t is 'photo' | 'document' => t === 'photo' || t === 'document');
-    const matchingMedia = activeEvidence.filter((e) => e.type === 'photo' || e.type === 'document');
+    const requiredVisualOrDoc = req.requiredEvidenceTypes.filter(
+      (t): t is 'photo' | 'document' => t === 'photo' || t === 'document'
+    );
+    const matchingMedia = activeEvidence.filter((e) =>
+      requiredVisualOrDoc.length > 0
+        ? requiredVisualOrDoc.includes(e.type as 'photo' | 'document')
+        : e.type === 'photo' || e.type === 'document'
+    );
+    const missingRequiredMediaTypes = requiredVisualOrDoc.filter(
+      (reqType) => !activeEvidence.some((e) => e.type === reqType)
+    );
     const hasMedia = matchingMedia.length > 0;
     const anyBlurredOrUnreadable = matchingMedia.some(
       (e) =>
@@ -216,7 +279,7 @@ export function evaluateTaskDeterministically(
         !reqChallenges.some((c) => c.evidenceReferenceId === latestBad.id)
       ) {
         autoChallenges.push({
-          id: makeChallengeId(task.id, req.id, latestBad.id.slice(-3)),
+          id: makeChallengeId(task.id, req.id, latestBad.id),
           taskId: task.id,
           requirementId: req.id,
           category: anyIrrelevant ? 'IRRELEVANT_EVIDENCE' : anyBlurredOrUnreadable ? 'UNREADABLE_EVIDENCE' : 'INSUFFICIENT_EVIDENCE',
@@ -230,24 +293,26 @@ export function evaluateTaskDeterministically(
           createdAt: new Date().toISOString(),
         });
       }
-    } else if (hasVoice && requiredVisualOrDoc.length > 0 && !hasMedia) {
-      // NEVER convert worker_reported into SUPPORTED without required evidence!
-      status = 'WORKER_REPORTED';
+    } else if (missingRequiredMediaTypes.length > 0) {
+      // NEVER convert worker_reported (or wrong media type) into SUPPORTED without required evidence!
+      status = hasVoice ? 'WORKER_REPORTED' : 'MISSING';
       uncertainty = 'HIGH';
-      evidenceSupportedSummary = 'No supporting photo/document attached yet to substantiate worker statement.';
-      rationale = 'Worker statement recorded, but mandatory visual/documentary evidence is still missing.';
-      unknowns.push(`Required ${requiredVisualOrDoc.join('/')} evidence has not been uploaded.`);
-      ruleNotes.push('Core Rule: WORKER_REPORTED never converts to SUPPORTED without required evidence.');
+      evidenceSupportedSummary = `Missing required ${missingRequiredMediaTypes.join(' / ')} evidence to satisfy ${req.id}.`;
+      rationale = hasVoice
+        ? 'Worker statement recorded, but mandatory visual/documentary evidence is still missing.'
+        : `Mandatory ${missingRequiredMediaTypes.join(' / ')} evidence has not been uploaded.`;
+      unknowns.push(`Required ${missingRequiredMediaTypes.join('/')} evidence has not been uploaded.`);
+      ruleNotes.push('Core Rule: Required media types must all be present before marking SUPPORTED.');
 
       if (!reqChallenges.some((c) => c.category === 'MISSING_EVIDENCE')) {
         autoChallenges.push({
-          id: makeChallengeId(task.id, req.id, 'MISS'),
+          id: makeChallengeId(task.id, req.id, `MISS_${missingRequiredMediaTypes.join('_')}`),
           taskId: task.id,
           requirementId: req.id,
           category: 'MISSING_EVIDENCE',
-          workerStatement: voiceRecords[voiceRecords.length - 1].rawTranscript,
-          reason: `You provided a spoken observation for ${req.id}, but the task pack requires supporting ${requiredVisualOrDoc.join(' / ')} evidence.`,
-          requestedAction: `Upload a clear ${requiredVisualOrDoc.join(' or ')} showing ${req.title.toLowerCase()}.`,
+          workerStatement: hasVoice ? voiceRecords[voiceRecords.length - 1].rawTranscript : 'No worker statement recorded.',
+          reason: `The task pack requires supporting ${missingRequiredMediaTypes.join(' / ')} evidence for ${req.id}.`,
+          requestedAction: `Upload a clear ${missingRequiredMediaTypes.join(' or ')} showing ${req.title.toLowerCase()}.`,
           status: 'OPEN',
           createdAt: new Date().toISOString(),
         });
@@ -320,17 +385,24 @@ export function evaluateTaskDeterministically(
     });
   }
 
+  // Restore original task-pack requirement order in output evaluations
+  const orderMap = new Map(taskPack.requirements.map((r, i) => [r.id, i]));
+  evaluations.sort((a, b) => (orderMap.get(a.requirementId) ?? 999) - (orderMap.get(b.requirementId) ?? 999));
+
   // Deterministic workflow status calculation
   const anyConflictOrEscalation = evaluations.some(
     (e) => e.status === 'CONTRADICTORY' || e.status === 'REQUIRES_EXPERT_REVIEW'
   );
   const anyOpenChallenge = task.challenges.some((c) => c.status === 'OPEN');
-  const anyMissingOrUnclear = evaluations.some(
-    (e) => e.requirementId !== 'R05' && (e.status === 'MISSING' || e.status === 'UNCLEAR' || e.status === 'WORKER_REPORTED')
+  const nonSummaryEvals = evaluations.filter((e) => !confirmationReqIds.has(e.requirementId));
+  const anyMissingOrUnclear = nonSummaryEvals.some(
+    (e) =>
+      e.status === 'MISSING' ||
+      e.status === 'UNCLEAR' ||
+      e.status === 'WORKER_REPORTED' ||
+      e.status === 'PARTIALLY_SUPPORTED'
   );
-  const allNonSummarySupported = evaluations
-    .filter((e) => e.requirementId !== 'R05')
-    .every((e) => e.status === 'SUPPORTED' || e.status === 'PARTIALLY_SUPPORTED');
+  const allNonSummarySupported = nonSummaryEvals.every((e) => e.status === 'SUPPORTED');
 
   let workflowStatus: WorkflowStatus = 'INCOMPLETE';
   if (anyConflictOrEscalation) {

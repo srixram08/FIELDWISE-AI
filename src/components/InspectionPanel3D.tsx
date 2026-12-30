@@ -147,7 +147,8 @@ export function InspectionPanel3D({
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.setSize(Math.max(container.clientWidth, 1), Math.max(container.clientHeight, 1), false);
+    renderer.domElement.className = 'block w-full h-full';
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
@@ -1269,21 +1270,38 @@ export function InspectionPanel3D({
       renderer.compile(scene, camera);
     }
 
+    let resizeRafId = 0;
+    let lastW = Math.max(container.clientWidth, 1);
+    let lastH = Math.max(container.clientHeight, 1);
     const ro = new ResizeObserver(() => {
-      if (!container) return;
-      const w = Math.max(container.clientWidth, 1);
-      const h = Math.max(container.clientHeight, 1);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
+      if (!container || disposed) return;
+      cancelAnimationFrame(resizeRafId);
+      resizeRafId = requestAnimationFrame(() => {
+        if (!container || disposed) return;
+        const w = Math.max(container.clientWidth, 1);
+        const h = Math.max(container.clientHeight, 1);
+        if (w === lastW && h === lastH) return;
+        lastW = w;
+        lastH = h;
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h, false);
+      });
     });
     ro.observe(container);
 
-    // Frame loop with strict software WebGL pacing via afterDraw
+    // Frame loop with strict software WebGL pacing via afterDraw + visibility/viewport pause
     let frameId = 0;
     let disposed = false;
+    let tabHidden = typeof document !== 'undefined' ? document.hidden : false;
+    let inViewport = true;
+    let loopRunning = false;
     let lastHmiUpdate = -1;
     const clock = new THREE.Clock();
+
+    function shouldAnimate(): boolean {
+      return !disposed && !tabHidden && inViewport;
+    }
 
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1303,14 +1321,41 @@ export function InspectionPanel3D({
           frameId = window.setTimeout(poll, 6);
         } else {
           gl.deleteSync(sync);
-          frameId = window.setTimeout(cb, 80);
+          if (shouldAnimate()) {
+            frameId = window.setTimeout(cb, 80);
+          } else {
+            loopRunning = false;
+          }
         }
       };
       frameId = window.setTimeout(poll, 6);
     }
 
+    function scheduleNextFrame() {
+      if (!shouldAnimate()) {
+        loopRunning = false;
+        return;
+      }
+      if (isSoftwareGl) {
+        afterDraw(tick);
+      } else {
+        frameId = requestAnimationFrame(tick);
+      }
+    }
+
+    function resumeLoop() {
+      if (loopRunning || !shouldAnimate()) return;
+      loopRunning = true;
+      // Drain elapsed delta accumulated while paused so damped animations never jump
+      clock.getDelta();
+      scheduleNextFrame();
+    }
+
     function tick() {
-      if (disposed) return;
+      if (!shouldAnimate()) {
+        loopRunning = false;
+        return;
+      }
       const dt = Math.min(clock.getDelta(), 0.05);
       const elapsed = clock.elapsedTime;
 
@@ -1371,20 +1416,55 @@ export function InspectionPanel3D({
       controls.update();
       renderer.render(scene, camera);
 
-      if (isSoftwareGl) {
-        afterDraw(tick);
-      } else {
-        frameId = requestAnimationFrame(tick);
-      }
+      scheduleNextFrame();
     }
 
-    tick();
+    const onVisibilityChange = () => {
+      tabHidden = document.hidden;
+      if (shouldAnimate()) {
+        resumeLoop();
+      } else {
+        cancelAnimationFrame(frameId);
+        clearTimeout(frameId);
+        loopRunning = false;
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    const io =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            (entries) => {
+              const entry = entries[0];
+              inViewport = entry ? entry.isIntersecting : true;
+              if (shouldAnimate()) {
+                resumeLoop();
+              } else {
+                cancelAnimationFrame(frameId);
+                clearTimeout(frameId);
+                loopRunning = false;
+              }
+            },
+            { threshold: 0.02 }
+          )
+        : null;
+    io?.observe(container);
+
+    // Draw initial frame synchronously once and start loop only when visible
+    renderer.render(scene, camera);
+    if (shouldAnimate()) {
+      loopRunning = true;
+      scheduleNextFrame();
+    }
 
     return () => {
       disposed = true;
       cancelAnimationFrame(frameId);
+      cancelAnimationFrame(resizeRafId);
       clearTimeout(frameId);
       ro.disconnect();
+      io?.disconnect();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       controls.dispose();
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);

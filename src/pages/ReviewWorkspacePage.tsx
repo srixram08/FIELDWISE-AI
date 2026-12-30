@@ -211,6 +211,43 @@ export function ReviewWorkspacePage() {
                   </div>
                 )}
 
+                {selectedTask.contradictions.length > 0 && (
+                  <div className="space-y-2.5 pt-2 border-t border-[#EEF0F2]">
+                    <div className="text-[11px] font-semibold text-red-800">Cross-Modal Contradictions</div>
+                    {selectedTask.contradictions.map((ct) => (
+                      <div key={ct.id} className="p-3 bg-red-50 border border-red-200 rounded text-xs space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono font-semibold text-red-900">
+                            {ct.id} · {ct.requirementId} · {ct.severity}
+                          </span>
+                          <StatusIndicator status={ct.status} compact />
+                        </div>
+                        <p className="text-[#2F353D]">{ct.explanation}</p>
+                        {ct.status !== 'RESOLVED_BY_REVIEWER' && (
+                          <div className="flex flex-wrap gap-2 pt-1">
+                            <button
+                              type="button"
+                              disabled={!isAuthorized}
+                              onClick={() => performAction('RESOLVE_CHALLENGE', ct.id)}
+                              className="px-3 py-1 bg-[#14181D] text-white rounded text-[11px] disabled:opacity-40"
+                            >
+                              Mark Conflict Resolved
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!isAuthorized}
+                              onClick={() => performAction('MAINTAIN_CHALLENGE', ct.id)}
+                              className="px-3 py-1 bg-white border border-red-300 text-red-800 rounded text-[11px] disabled:opacity-40"
+                            >
+                              Escalate Conflict
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 <div className="pt-3 border-t border-[#EEF0F2] space-y-3">
                   <textarea
                     rows={3}

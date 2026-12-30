@@ -142,6 +142,7 @@ export interface EvidenceItem {
   replacesEvidenceId?: string;
   isActive: boolean;
   dataOrigin: DataOrigin;
+  contentSha256?: string;
 }
 
 export interface EvidenceChallenge {
@@ -282,6 +283,9 @@ export interface QualityDossier {
   reviewedBy?: string;
   reviewedAt?: string;
   dataOrigin: DataOrigin;
+  provenanceDigest?: string;
+  provenanceAlgorithm?: 'SHA-256';
+  provenanceCanonicalAt?: string;
 }
 
 export interface DependencyGraphNodeData {

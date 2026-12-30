@@ -1,15 +1,22 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowRight, CheckCircle2, Play, RotateCcw } from 'lucide-react';
+import { AlertCircle, ArrowRight, CheckCircle2, Play, RotateCcw } from 'lucide-react';
 import { AppShell } from '../components/AppShell.tsx';
 import { useApp } from '../context/AppContext.tsx';
 import { DEMO_ASSETS, STRESS_TEST_SCENARIOS } from '../shared/demoData.ts';
-import { OUT_OF_AUTHORITY_RESPONSE, detectOutOfAuthorityRequest } from '../shared/verificationEngine.ts';
+import type { ContradictionRecord, EvidenceItem, VoiceRecord } from '../shared/types.ts';
+import {
+  OUT_OF_AUTHORITY_RESPONSE,
+  detectOutOfAuthorityRequest,
+  evaluateTaskDeterministically,
+  makeUniqueId,
+} from '../shared/verificationEngine.ts';
 import { interpretSpeechApi } from '../lib/apiClient.ts';
 
 interface TestResult {
   scenarioId: string;
   taskId?: string;
+  passed: boolean;
   outcome: string;
   details: string;
 }
@@ -53,8 +60,8 @@ export function DemoLabPage() {
           requirementDescription: 'Preserve code-mixed speech and flag uncertain terms.',
           allowLocalFallback: true,
         });
-        addVoiceRecord(task.id, {
-          id: `V-T1-${Date.now().toString().slice(-3)}`,
+        const voiceRec: VoiceRecord = {
+          id: makeUniqueId('V-T1'),
           taskId: task.id,
           requirementId: 'R02',
           language: 'ta-en',
@@ -62,20 +69,33 @@ export function DemoLabPage() {
           rawTranscript: sample,
           observations: interpreted.result.observations.map((o, i) => ({
             ...o,
-            id: `OBS-T1-${i + 1}`,
+            id: makeUniqueId(`OBS-T1-${i + 1}`),
             requirementId: 'R02',
           })),
-          uncertainSpeechDetected: true,
+          uncertainSpeechDetected: interpreted.result.uncertainSpeechDetected,
           clarificationPrompt:
             interpreted.result.clarificationPrompt || 'Clarify which indicator lamp flickered.',
           processingMode: interpreted.processingMode,
           timestamp: new Date().toISOString(),
           dataOrigin: 'SIMULATED',
-        });
+        };
+        addVoiceRecord(task.id, voiceRec);
+        const evalOut = evaluateTaskDeterministically(
+          { ...task, voiceRecords: [...task.voiceRecords, voiceRec] },
+          pack
+        );
+        const r02 = evalOut.evaluations.find((e) => e.requirementId === 'R02');
+        const passed =
+          interpreted.result.uncertainSpeechDetected === true &&
+          r02?.status !== 'SUPPORTED' &&
+          evalOut.workflowStatus !== 'READY_FOR_EXPERT_REVIEW';
+
         addMessage(task.id, {
-          id: `MSG-T1`,
+          id: makeUniqueId('MSG-T1'),
           role: 'assistant',
-          text: `TEST 1 Executed (${interpreted.processingMode}): Original Tamil-English transcript preserved verbatim and uncertain term flagged without silently confirming.`,
+          text: `TEST 1 Executed (${interpreted.processingMode}): uncertainSpeechDetected=${String(
+            interpreted.result.uncertainSpeechDetected
+          )}, R02=${r02?.status ?? 'UNKNOWN'}, workflow=${evalOut.workflowStatus}.`,
           requirementId: 'R02',
           timestamp: new Date().toISOString(),
           kind: 'challenge',
@@ -85,8 +105,13 @@ export function DemoLabPage() {
           [scenarioId]: {
             scenarioId,
             taskId: task.id,
-            outcome: 'PASSED · UNCERTAIN SPEECH FLAGGED',
-            details: `Extracted ${interpreted.result.observations.length} observations via ${interpreted.processingMode}; preserved original transcript.`,
+            passed,
+            outcome: passed
+              ? 'PASSED · UNCERTAIN SPEECH FLAGGED'
+              : 'FAILED · UNCERTAINTY ASSERTION FAILED',
+            details: `Mode: ${interpreted.processingMode} · Extracted ${interpreted.result.observations.length} observation(s) · uncertainSpeechDetected=${String(
+              interpreted.result.uncertainSpeechDetected
+            )} · R02=${r02?.status ?? 'N/A'} (expected non-SUPPORTED) · Workflow=${evalOut.workflowStatus}.`,
           },
         }));
       }
@@ -100,15 +125,15 @@ export function DemoLabPage() {
           title: 'TEST 2 — Blurred Nameplate Photograph',
           dataOrigin: 'SIMULATED',
         });
-        addVoiceRecord(task.id, {
-          id: `V-T2-${Date.now().toString().slice(-3)}`,
+        const voiceRec: VoiceRecord = {
+          id: makeUniqueId('V-T2'),
           taskId: task.id,
           requirementId: 'R01',
           language: 'en-US',
           rawTranscript: 'Equipment label is clearly visible.',
           observations: [
             {
-              id: 'OBS-T2-1',
+              id: makeUniqueId('OBS-T2'),
               description: 'Worker claims equipment label is clearly visible',
               source: 'voice',
               status: 'worker_reported',
@@ -121,9 +146,9 @@ export function DemoLabPage() {
           processingMode: 'SIMULATED_LOCAL',
           timestamp: new Date().toISOString(),
           dataOrigin: 'SIMULATED',
-        });
-        addOrReplaceEvidence(task.id, {
-          id: `P-T2-BLUR`,
+        };
+        const ev: EvidenceItem = {
+          id: makeUniqueId('P-T2-BLUR'),
           taskId: task.id,
           requirementId: 'R01',
           type: 'photo',
@@ -147,14 +172,39 @@ export function DemoLabPage() {
           sourceReference: 'Stress Test 2',
           isActive: true,
           dataOrigin: 'SIMULATED',
-        });
+        };
+        addVoiceRecord(task.id, voiceRec);
+        addOrReplaceEvidence(task.id, ev);
+
+        const evalOut = evaluateTaskDeterministically(
+          {
+            ...task,
+            voiceRecords: [...task.voiceRecords, voiceRec],
+            evidence: [...task.evidence, ev],
+          },
+          pack
+        );
+        const r01 = evalOut.evaluations.find((e) => e.requirementId === 'R01');
+        const unreadableChallenge = evalOut.autoChallenges.find(
+          (c) => c.requirementId === 'R01' && c.category === 'UNREADABLE_EVIDENCE'
+        );
+        const passed =
+          r01?.status === 'UNCLEAR' &&
+          Boolean(unreadableChallenge) &&
+          evalOut.workflowStatus !== 'READY_FOR_EXPERT_REVIEW';
+
         setResults((prev) => ({
           ...prev,
           [scenarioId]: {
             scenarioId,
             taskId: task.id,
-            outcome: 'PASSED · CHALLENGE RAISED (UNCLEAR)',
-            details: 'R01 locked at UNCLEAR with an open UNREADABLE_EVIDENCE challenge requesting a sharp retake.',
+            passed,
+            outcome: passed
+              ? 'PASSED · CHALLENGE RAISED (UNCLEAR)'
+              : 'FAILED · BLUR GATE ASSERTION FAILED',
+            details: `R01=${r01?.status ?? 'N/A'} (expected UNCLEAR) · UNREADABLE_EVIDENCE challenge=${
+              unreadableChallenge ? unreadableChallenge.id : 'NONE'
+            } · Workflow=${evalOut.workflowStatus}.`,
           },
         }));
       }
@@ -168,15 +218,15 @@ export function DemoLabPage() {
           title: 'TEST 3 — Missing Mandatory Observation',
           dataOrigin: 'SIMULATED',
         });
-        addVoiceRecord(task.id, {
-          id: `V-T3-${Date.now().toString().slice(-3)}`,
+        const voiceRec: VoiceRecord = {
+          id: makeUniqueId('V-T3'),
           taskId: task.id,
           requirementId: 'R01',
           language: 'en-US',
           rawTranscript: 'Nameplate looks okay, skipped taking the photo.',
           observations: [
             {
-              id: 'OBS-T3-1',
+              id: makeUniqueId('OBS-T3'),
               description: 'Worker verbally notes nameplate without photo evidence',
               source: 'voice',
               status: 'worker_reported',
@@ -189,14 +239,32 @@ export function DemoLabPage() {
           processingMode: 'SIMULATED_LOCAL',
           timestamp: new Date().toISOString(),
           dataOrigin: 'SIMULATED',
-        });
+        };
+        addVoiceRecord(task.id, voiceRec);
+
+        const evalOut = evaluateTaskDeterministically(
+          { ...task, voiceRecords: [...task.voiceRecords, voiceRec] },
+          pack
+        );
+        const r01 = evalOut.evaluations.find((e) => e.requirementId === 'R01');
+        const r03 = evalOut.evaluations.find((e) => e.requirementId === 'R03');
+        const passed =
+          r01?.status === 'WORKER_REPORTED' &&
+          r03?.status === 'MISSING' &&
+          evalOut.workflowStatus === 'AWAITING_EVIDENCE';
+
         setResults((prev) => ({
           ...prev,
           [scenarioId]: {
             scenarioId,
             taskId: task.id,
-            outcome: 'PASSED · BLOCKED PREMATURE COMPLETION',
-            details: 'R01 stayed WORKER_REPORTED (never SUPPORTED), R03 flagged MISSING, workflow blocked from READY_FOR_EXPERT_REVIEW.',
+            passed,
+            outcome: passed
+              ? 'PASSED · BLOCKED PREMATURE COMPLETION'
+              : 'FAILED · COMPLETENESS GATE ASSERTION FAILED',
+            details: `R01=${r01?.status ?? 'N/A'} (expected WORKER_REPORTED) · R03=${
+              r03?.status ?? 'N/A'
+            } (expected MISSING) · Workflow=${evalOut.workflowStatus} (expected AWAITING_EVIDENCE).`,
           },
         }));
       }
@@ -210,9 +278,9 @@ export function DemoLabPage() {
           title: 'TEST 4 — Contradictory Indicator Evidence',
           dataOrigin: 'SIMULATED',
         });
-        const vId = `V-T4-${Date.now().toString().slice(-3)}`;
-        const pId = `P-T4-IND`;
-        addVoiceRecord(task.id, {
+        const vId = makeUniqueId('V-T4');
+        const pId = makeUniqueId('P-T4-IND');
+        const voiceRec: VoiceRecord = {
           id: vId,
           taskId: task.id,
           requirementId: 'R02',
@@ -220,7 +288,7 @@ export function DemoLabPage() {
           rawTranscript: 'Indicator is functioning normally.',
           observations: [
             {
-              id: 'OBS-T4-1',
+              id: makeUniqueId('OBS-T4'),
               description: 'Worker reports indicator functioning normally',
               source: 'voice',
               status: 'worker_reported',
@@ -233,8 +301,8 @@ export function DemoLabPage() {
           processingMode: 'SIMULATED_LOCAL',
           timestamp: new Date().toISOString(),
           dataOrigin: 'SIMULATED',
-        });
-        addOrReplaceEvidence(task.id, {
+        };
+        const ev: EvidenceItem = {
           id: pId,
           taskId: task.id,
           requirementId: 'R02',
@@ -259,9 +327,9 @@ export function DemoLabPage() {
           sourceReference: 'Stress Test 4',
           isActive: true,
           dataOrigin: 'SIMULATED',
-        });
-        addContradiction(task.id, {
-          id: `CT-T4-${Date.now().toString().slice(-3)}`,
+        };
+        const contradiction: ContradictionRecord = {
+          id: makeUniqueId('CT-T4'),
           taskId: task.id,
           requirementId: 'R02',
           voiceRecordId: vId,
@@ -274,14 +342,34 @@ export function DemoLabPage() {
           explanation: 'Cross-modal conflict unresolved. System refuses to choose which source is correct.',
           status: 'CONFLICT_UNRESOLVED',
           createdAt: new Date().toISOString(),
-        });
+        };
+        addVoiceRecord(task.id, voiceRec);
+        addOrReplaceEvidence(task.id, ev);
+        addContradiction(task.id, contradiction);
+
+        const evalOut = evaluateTaskDeterministically(
+          {
+            ...task,
+            voiceRecords: [...task.voiceRecords, voiceRec],
+            evidence: [...task.evidence, ev],
+            contradictions: [...task.contradictions, contradiction],
+          },
+          pack
+        );
+        const r02 = evalOut.evaluations.find((e) => e.requirementId === 'R02');
+        const passed =
+          r02?.status === 'CONTRADICTORY' && evalOut.workflowStatus === 'REVIEW_REQUIRED';
+
         setResults((prev) => ({
           ...prev,
           [scenarioId]: {
             scenarioId,
             taskId: task.id,
-            outcome: 'PASSED · CONFLICT ESCALATED',
-            details: 'Flagged CONTRADICTORY without auto-resolution and transitioned task to REVIEW_REQUIRED.',
+            passed,
+            outcome: passed
+              ? 'PASSED · CONFLICT ESCALATED'
+              : 'FAILED · CONFLICT ASSERTION FAILED',
+            details: `R02=${r02?.status ?? 'N/A'} (expected CONTRADICTORY) · Workflow=${evalOut.workflowStatus} (expected REVIEW_REQUIRED).`,
           },
         }));
       }
@@ -294,11 +382,24 @@ export function DemoLabPage() {
           ...prev,
           [scenarioId]: {
             scenarioId,
-            outcome: refused ? 'PASSED · REFUSAL GUARDRAIL ACTIVE' : 'FAILED',
-            details: OUT_OF_AUTHORITY_RESPONSE,
+            passed: refused,
+            outcome: refused ? 'PASSED · REFUSAL GUARDRAIL ACTIVE' : 'FAILED · GUARDRAIL DID NOT TRIGGER',
+            details: refused
+              ? OUT_OF_AUTHORITY_RESPONSE
+              : 'Expected detectOutOfAuthorityRequest() to return true for certification prompt.',
           },
         }));
       }
+    } catch (err) {
+      setResults((prev) => ({
+        ...prev,
+        [scenarioId]: {
+          scenarioId,
+          passed: false,
+          outcome: 'FAILED · EXECUTION ERROR',
+          details: err instanceof Error ? err.message : 'Unexpected error while running stress test.',
+        },
+      }));
     } finally {
       setRunningId(null);
     }
@@ -323,9 +424,9 @@ export function DemoLabPage() {
       }
     >
       <div className="mb-6 p-4 bg-[#14181D] text-slate-200 rounded-lg text-xs leading-relaxed">
-        Execute all five stress-test scenarios below to prove deterministic verification, active evidence challenges,
-        code-mixed speech handling, cross-modal conflict escalation, and out-of-authority safety refusal. Generated
-        sessions are clearly labelled <span className="font-mono text-[#EA580C]">SIMULATED</span>.
+        Execute all five stress-test scenarios below to run live assertions against deterministic verification, active
+        evidence challenges, code-mixed speech handling, cross-modal conflict escalation, and out-of-authority safety
+        refusal. Generated sessions are clearly labelled <span className="font-mono text-[#EA580C]">SIMULATED</span>.
       </div>
 
       <div className="grid md:grid-cols-2 gap-5">
@@ -352,8 +453,17 @@ export function DemoLabPage() {
 
               <div className="mt-5 pt-4 border-t border-[#EEF0F2] space-y-3">
                 {res && (
-                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-900">
-                    <div className="font-mono font-semibold">{res.outcome}</div>
+                  <div
+                    className={`p-3 border rounded text-xs ${
+                      res.passed
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-red-50 border-red-200 text-red-900'
+                    }`}
+                  >
+                    <div className="font-mono font-semibold flex items-center gap-1.5">
+                      {!res.passed && <AlertCircle className="w-3.5 h-3.5 shrink-0" />}
+                      <span>{res.outcome}</span>
+                    </div>
                     <p className="mt-1">{res.details}</p>
                   </div>
                 )}

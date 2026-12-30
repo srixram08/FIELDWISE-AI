@@ -1,5 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+} from 'firebase/auth';
 import {
   collection,
   doc,
@@ -34,7 +41,8 @@ import type {
   UserRole,
   VoiceRecord,
 } from '../shared/types.ts';
-import { evaluateTaskDeterministically } from '../shared/verificationEngine.ts';
+import { evaluateTaskDeterministically, makeUniqueId } from '../shared/verificationEngine.ts';
+import { sealDossierProvenance } from '../shared/provenance.ts';
 import {
   ADMIN_EMAIL,
   OperationType,
@@ -44,7 +52,20 @@ import {
   handleFirestoreError,
   testConnection,
 } from '../lib/firebase.ts';
-import { fetchHealth, generateDossierNarrativeApi, type HealthStatus } from '../lib/apiClient.ts';
+import {
+  analyzeMediaApi,
+  fetchHealth,
+  generateDossierNarrativeApi,
+  interpretSpeechApi,
+  type HealthStatus,
+} from '../lib/apiClient.ts';
+import {
+  countQueuedCaptures,
+  listQueuedCaptures,
+  removeQueuedCapture,
+  type QueuedEvidencePayload,
+  type QueuedVoicePayload,
+} from '../lib/offlineQueue.ts';
 
 const STORAGE_KEY = 'fieldwise_ai_workspace_v1';
 
@@ -82,20 +103,95 @@ function loadInitialState(): PersistedState {
   };
 }
 
+function stripLargeDataUrls(state: PersistedState): PersistedState {
+  return {
+    ...state,
+    tasks: state.tasks.map((t) => ({
+      ...t,
+      evidence: t.evidence.map((e) => ({
+        ...e,
+        previewUrl: e.previewUrl.startsWith('data:') ? '' : e.previewUrl,
+      })),
+      voiceRecords: t.voiceRecords.map((v) => ({
+        ...v,
+        audioUrl: undefined,
+      })),
+    })),
+    dossiers: state.dossiers.map((d) => ({
+      ...d,
+      evidence: d.evidence.map((e) => ({
+        ...e,
+        previewUrl: e.previewUrl.startsWith('data:') ? '' : e.previewUrl,
+      })),
+      voiceRecords: d.voiceRecords.map((v) => ({
+        ...v,
+        audioUrl: undefined,
+      })),
+    })),
+  };
+}
+
+function sanitizeForFirestore<T>(val: T): T {
+  return JSON.parse(JSON.stringify(val));
+}
+
+function compactTaskForFirestore(task: InspectionTask): InspectionTask {
+  return sanitizeForFirestore({
+    ...task,
+    // Keep Firestore documents well below the 1 MB limit
+    evidence: task.evidence.map((e) => ({
+      ...e,
+      previewUrl: e.previewUrl.startsWith('data:') ? '' : e.previewUrl,
+    })),
+    voiceRecords: task.voiceRecords.map((v) => ({
+      ...v,
+      audioUrl: undefined,
+    })),
+  });
+}
+
+function compactDossierForFirestore(dossier: QualityDossier): QualityDossier {
+  return sanitizeForFirestore({
+    ...dossier,
+    evidence: dossier.evidence.map((e) => ({
+      ...e,
+      previewUrl: e.previewUrl.startsWith('data:') ? '' : e.previewUrl,
+    })),
+    voiceRecords: dossier.voiceRecords.map((v) => ({
+      ...v,
+      audioUrl: undefined,
+    })),
+  });
+}
+
+function sanitizeFirestoreId(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  return cleaned || makeUniqueId('ID');
+}
+
 interface AppContextValue {
   user: UserProfile | null;
   authReady: boolean;
   isDemoMode: boolean;
   health: HealthStatus | null;
+  syncError: string | null;
+  clearSyncError: () => void;
+  isOnline: boolean;
+  offlineQueueCount: number;
+  syncingOfflineQueue: boolean;
+  refreshOfflineQueue: () => Promise<void>;
+  syncOfflineQueue: () => Promise<{ synced: number; failed: number }>;
   taskPacks: TaskPack[];
   tasks: InspectionTask[];
   dossiers: QualityDossier[];
   auditLogs: AuditLogEntry[];
   signInWithGoogle: () => Promise<void>;
+  signInWithEmail: (email: string, password: string) => Promise<void>;
+  registerWithEmail: (displayName: string, email: string, password: string) => Promise<void>;
   enterDemoMode: (role?: UserRole) => void;
   switchDemoRole: (role: UserRole) => void;
   logout: () => Promise<void>;
-  updateUserProfile: (updates: Partial<UserProfile>) => Promise<void>;
+  updateUserProfile: (updates: Partial<UserProfile>) => Promise<{ ok: boolean; error?: string }>;
   createTask: (params: {
     taskPackId: string;
     equipmentTag: string;
@@ -127,23 +223,52 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
 
-function sanitizeForFirestore<T>(val: T): T {
-  return JSON.parse(JSON.stringify(val));
-}
-
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<PersistedState>(() => loadInitialState());
+  const stateRef = useRef<PersistedState>(state);
   const [authReady, setAuthReady] = useState(false);
   const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [offlineQueueCount, setOfflineQueueCount] = useState<number>(0);
+  const [syncingOfflineQueue, setSyncingOfflineQueue] = useState<boolean>(false);
 
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  const refreshOfflineQueue = useCallback(async () => {
+    const count = await countQueuedCaptures();
+    setOfflineQueueCount(count);
+  }, []);
+
+  useEffect(() => {
+    void refreshOfflineQueue();
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [refreshOfflineQueue]);
+
+  const clearSyncError = useCallback(() => setSyncError(null), []);
   const isDemoMode = Boolean(state.user?.isDemoUser);
 
-  // Persist locally for instant resilience and demo mode
+  // Persist locally with quota-safe fallback (strips large inline base64 previews if quota exceeded)
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
-      // Storage quota full (e.g. large base64 images) - keep in-memory state working
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(stripLargeDataUrls(state)));
+      } catch {
+        // Keep in-memory state working
+      }
     }
   }, [state]);
 
@@ -165,16 +290,128 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void testConnection();
   }, []);
 
-  // Subscribe to Firebase Auth changes
+  // Firestore write helpers (always called OUTSIDE React setState updaters)
+  const reportSyncError = useCallback((contextLabel: string, err: unknown) => {
+    const raw = err instanceof Error ? err.message : String(err);
+    setSyncError(`Cloud sync failed (${contextLabel}): ${raw.slice(0, 140)}`);
+  }, []);
+
+  const syncTaskToFirestore = useCallback(
+    async (task: InspectionTask, owner: UserProfile | null) => {
+      if (!owner || owner.isDemoUser || !auth.currentUser) return;
+      if (task.dataOrigin === 'SIMULATED') return;
+      try {
+        const ownerId =
+          task.workerId && /^[a-zA-Z0-9_-]{1,128}$/.test(task.workerId) && owner.role !== 'worker'
+            ? task.workerId
+            : auth.currentUser.uid;
+        await setDoc(doc(db, 'tasks', sanitizeFirestoreId(task.id)), {
+          id: sanitizeFirestoreId(task.id),
+          ownerId,
+          taskCode: task.taskCode.slice(0, 40),
+          taskPackVersion: task.taskPackVersion.slice(0, 20),
+          workflowStatus: task.workflowStatus,
+          dataOrigin: task.dataOrigin,
+          payload: compactTaskForFirestore(task),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        reportSyncError(`task ${task.id}`, err);
+        try {
+          handleFirestoreError(err, OperationType.WRITE, `tasks/${task.id}`);
+        } catch {
+          // Handled via syncError banner
+        }
+      }
+    },
+    [reportSyncError]
+  );
+
+  const syncDossierToFirestore = useCallback(
+    async (dossier: QualityDossier, owner: UserProfile | null, ownerIdOverride?: string) => {
+      if (!owner || owner.isDemoUser || !auth.currentUser) return;
+      if (dossier.dataOrigin === 'SIMULATED') return;
+      try {
+        const dossierId = sanitizeFirestoreId(dossier.id);
+        const taskId = sanitizeFirestoreId(dossier.taskId);
+        const ownerId = ownerIdOverride && /^[a-zA-Z0-9_-]{1,128}$/.test(ownerIdOverride)
+          ? ownerIdOverride
+          : auth.currentUser.uid;
+        await setDoc(doc(db, 'dossiers', dossierId), {
+          id: dossierId,
+          ownerId,
+          taskId,
+          workflowStatus: dossier.workflowStatus,
+          payload: compactDossierForFirestore(dossier),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        reportSyncError(`dossier ${dossier.id}`, err);
+        try {
+          handleFirestoreError(err, OperationType.WRITE, `dossiers/${dossier.id}`);
+        } catch {
+          // Handled via syncError banner
+        }
+      }
+    },
+    [reportSyncError]
+  );
+
+  const syncTaskPackToFirestore = useCallback(
+    async (pack: TaskPack, owner: UserProfile | null) => {
+      if (!owner || owner.isDemoUser || !auth.currentUser || owner.role !== 'admin') return;
+      try {
+        const packId = sanitizeFirestoreId(pack.id);
+        await setDoc(doc(db, 'taskPacks', packId), {
+          id: packId,
+          code: pack.code.slice(0, 40),
+          version: pack.version.slice(0, 20),
+          title: pack.title.slice(0, 200),
+          active: pack.active,
+          ownerId: auth.currentUser.uid,
+          payload: sanitizeForFirestore(pack),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        reportSyncError(`task pack ${pack.code}`, err);
+      }
+    },
+    [reportSyncError]
+  );
+
+  const syncAuditLogToFirestore = useCallback(
+    async (entry: AuditLogEntry, owner: UserProfile | null) => {
+      if (!owner || owner.isDemoUser || !auth.currentUser) return;
+      try {
+        const logId = sanitizeFirestoreId(entry.id);
+        const docBody: Record<string, unknown> = {
+          id: logId,
+          actorId: auth.currentUser.uid,
+          action: entry.action.slice(0, 80),
+          details: entry.details.slice(0, 600),
+          createdAt: serverTimestamp(),
+        };
+        if (entry.taskId) {
+          docBody.taskId = sanitizeFirestoreId(entry.taskId);
+        }
+        await setDoc(doc(db, 'auditLogs', logId), docBody);
+      } catch (err) {
+        reportSyncError('audit log', err);
+      }
+    },
+    [reportSyncError]
+  );
+
+  // Subscribe to Firebase Auth changes & load live Firestore collections
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
         try {
           const userRef = doc(db, 'users', fbUser.uid);
           const snap = await getDoc(userRef);
-          const defaultRole: UserRole =
-            fbUser.email === ADMIN_EMAIL ? 'admin' : 'worker';
+          const defaultRole: UserRole = fbUser.email === ADMIN_EMAIL ? 'admin' : 'worker';
           let profile: UserProfile;
+
           if (snap.exists()) {
             const data = snap.data();
             profile = {
@@ -211,71 +448,119 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
           setState((prev) => ({ ...prev, user: profile }));
 
-          // Load user's live Firestore tasks if any
-          const tasksQ = query(
-            collection(db, 'tasks'),
-            where('ownerId', '==', fbUser.uid),
-            limit(25)
-          );
-          const taskSnaps = await getDocs(tasksQ);
-          if (!taskSnaps.empty) {
-            const loadedTasks: InspectionTask[] = [];
-            taskSnaps.forEach((d) => {
+          const isElevated = ['reviewer', 'supervisor', 'admin'].includes(profile.role);
+
+          const [taskRes, dossierRes, packRes, auditRes] = await Promise.allSettled([
+            getDocs(
+              isElevated
+                ? query(collection(db, 'tasks'), limit(50))
+                : query(collection(db, 'tasks'), where('ownerId', '==', fbUser.uid), limit(50))
+            ),
+            getDocs(
+              isElevated
+                ? query(collection(db, 'dossiers'), limit(50))
+                : query(collection(db, 'dossiers'), where('ownerId', '==', fbUser.uid), limit(50))
+            ),
+            getDocs(
+              profile.role === 'admin'
+                ? query(collection(db, 'taskPacks'), limit(30))
+                : query(collection(db, 'taskPacks'), where('active', '==', true), limit(30))
+            ),
+            getDocs(
+              isElevated
+                ? query(collection(db, 'auditLogs'), limit(100))
+                : query(collection(db, 'auditLogs'), where('actorId', '==', fbUser.uid), limit(60))
+            ),
+          ]);
+
+          const loadedTasks: InspectionTask[] = [];
+          if (taskRes.status === 'fulfilled') {
+            taskRes.value.forEach((d) => {
               const p = d.data().payload as InspectionTask | undefined;
               if (p && p.id) loadedTasks.push(p);
             });
-            if (loadedTasks.length > 0) {
-              setState((prev) => {
-                const map = new Map<string, InspectionTask>();
-                prev.tasks.forEach((t) => map.set(t.id, t));
-                loadedTasks.forEach((t) => map.set(t.id, t));
-                return { ...prev, tasks: Array.from(map.values()) };
+          }
+
+          const loadedDossiers: QualityDossier[] = [];
+          if (dossierRes.status === 'fulfilled') {
+            dossierRes.value.forEach((d) => {
+              const p = d.data().payload as QualityDossier | undefined;
+              if (p && p.id) loadedDossiers.push(p);
+            });
+          }
+
+          const loadedPacks: TaskPack[] = [];
+          if (packRes.status === 'fulfilled') {
+            packRes.value.forEach((d) => {
+              const p = d.data().payload as TaskPack | undefined;
+              if (p && p.id) loadedPacks.push(p);
+            });
+          }
+
+          const loadedAudits: AuditLogEntry[] = [];
+          if (auditRes.status === 'fulfilled') {
+            auditRes.value.forEach((d) => {
+              const data = d.data();
+              const createdAt = data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : new Date().toISOString();
+              loadedAudits.push({
+                id: String(data.id || d.id),
+                taskId: data.taskId ? String(data.taskId) : undefined,
+                actorId: String(data.actorId || ''),
+                actorName: String(data.actorId === fbUser.uid ? profile.displayName : 'Team Member'),
+                actorRole: data.actorId === fbUser.uid ? profile.role : 'worker',
+                action: String(data.action || 'EVENT'),
+                details: String(data.details || ''),
+                timestamp: createdAt,
+                dataOrigin: 'LIVE',
               });
-            }
+            });
+          }
+
+          const anyLoadFailed = [taskRes, dossierRes, packRes, auditRes].some((r) => r.status === 'rejected');
+          if (anyLoadFailed) {
+            setSyncError('Some cloud records could not be loaded from Firestore. Verify connection or permissions.');
+          }
+
+          if (loadedTasks.length || loadedDossiers.length || loadedPacks.length || loadedAudits.length) {
+            setState((prev) => {
+              const taskMap = new Map<string, InspectionTask>();
+              prev.tasks.forEach((t) => taskMap.set(t.id, t));
+              loadedTasks.forEach((t) => taskMap.set(t.id, t));
+
+              const dossierMap = new Map<string, QualityDossier>();
+              prev.dossiers.forEach((d) => dossierMap.set(d.id, d));
+              loadedDossiers.forEach((d) => dossierMap.set(d.id, d));
+
+              const packMap = new Map<string, TaskPack>();
+              prev.taskPacks.forEach((p) => packMap.set(p.id, p));
+              loadedPacks.forEach((p) => packMap.set(p.id, p));
+
+              const auditMap = new Map<string, AuditLogEntry>();
+              prev.auditLogs.forEach((a) => auditMap.set(a.id, a));
+              loadedAudits.forEach((a) => auditMap.set(a.id, a));
+
+              const sortedAudits = Array.from(auditMap.values())
+                .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+                .slice(0, 150);
+
+              return {
+                ...prev,
+                tasks: Array.from(taskMap.values()),
+                dossiers: Array.from(dossierMap.values()),
+                taskPacks: Array.from(packMap.values()),
+                auditLogs: sortedAudits,
+              };
+            });
           }
         } catch (err) {
           console.error('Auth profile sync warning:', err);
+          reportSyncError('profile load', err);
         }
       }
       setAuthReady(true);
     });
     return unsub;
-  }, []);
-
-  const syncTaskToFirestore = useCallback(async (task: InspectionTask, owner: UserProfile | null) => {
-    if (!owner || owner.isDemoUser || !auth.currentUser) return;
-    if (task.dataOrigin === 'SIMULATED') return;
-    try {
-      const compactTask = sanitizeForFirestore({
-        ...task,
-        // Avoid storing huge inline data URLs inside Firestore 1MB docs
-        evidence: task.evidence.map((e) => ({
-          ...e,
-          previewUrl: e.previewUrl.startsWith('data:') ? '' : e.previewUrl,
-        })),
-        voiceRecords: task.voiceRecords.map((v) => ({
-          ...v,
-          audioUrl: undefined,
-        })),
-      });
-      await setDoc(doc(db, 'tasks', task.id), {
-        id: task.id,
-        ownerId: auth.currentUser.uid,
-        taskCode: task.taskCode,
-        taskPackVersion: task.taskPackVersion,
-        workflowStatus: task.workflowStatus,
-        dataOrigin: task.dataOrigin,
-        payload: compactTask,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      try {
-        handleFirestoreError(err, OperationType.WRITE, `tasks/${task.id}`);
-      } catch {
-        // Keep local state functional even if Firestore rejects/quota hits
-      }
-    }
-  }, []);
+  }, [reportSyncError]);
 
   const getTaskPackById = useCallback(
     (id: string): TaskPack => {
@@ -286,63 +571,76 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const logAudit = useCallback(
     (action: string, details: string, taskId?: string) => {
-      setState((prev) => {
-        const actor = prev.user ?? DEMO_USER;
-        const entry: AuditLogEntry = {
-          id: `AUD-${Date.now()}-${Math.floor(Math.random() * 999)}`,
-          taskId,
-          actorId: actor.uid,
-          actorName: actor.displayName,
-          actorRole: actor.role,
-          action,
-          details,
-          timestamp: new Date().toISOString(),
-          dataOrigin: actor.isDemoUser ? 'SIMULATED' : 'LIVE',
-        };
-        return {
-          ...prev,
-          auditLogs: [entry, ...prev.auditLogs].slice(0, 120),
-        };
-      });
+      const current = stateRef.current;
+      const actor = current.user ?? DEMO_USER;
+      const entry: AuditLogEntry = {
+        id: makeUniqueId('AUD'),
+        taskId,
+        actorId: actor.uid,
+        actorName: actor.displayName,
+        actorRole: actor.role,
+        action,
+        details,
+        timestamp: new Date().toISOString(),
+        dataOrigin: actor.isDemoUser ? 'SIMULATED' : 'LIVE',
+      };
+      setState((prev) => ({
+        ...prev,
+        auditLogs: [entry, ...prev.auditLogs].slice(0, 150),
+      }));
+      void syncAuditLogToFirestore(entry, current.user);
     },
-    []
+    [syncAuditLogToFirestore]
   );
 
+  // Computes updated task outside React's updater so Firestore sync runs exactly once (StrictMode-safe)
   const mutateTask = useCallback(
-    (taskId: string, updater: (t: InspectionTask, pack: TaskPack) => InspectionTask) => {
-      setState((prev) => {
-        const idx = prev.tasks.findIndex((t) => t.id === taskId);
-        if (idx === -1) return prev;
-        const current = prev.tasks[idx];
-        const pack = prev.taskPacks.find((p) => p.id === current.taskPackId) ?? prev.taskPacks[0];
-        const draft = updater(current, pack);
-        const { evaluations, workflowStatus, autoChallenges } = evaluateTaskDeterministically(draft, pack);
+    (taskId: string, updater: (t: InspectionTask, pack: TaskPack) => InspectionTask): InspectionTask | null => {
+      const currentState = stateRef.current;
+      const idx = currentState.tasks.findIndex((t) => t.id === taskId);
+      if (idx === -1) return null;
 
-        // Merge any newly raised deterministic challenges (avoid duplicate IDs)
-        const existingChallengeIds = new Set(draft.challenges.map((c) => c.id));
-        const mergedChallenges = [
-          ...draft.challenges,
-          ...autoChallenges.filter((ac) => !existingChallengeIds.has(ac.id)),
-        ];
+      const currentTask = currentState.tasks[idx];
+      const pack = currentState.taskPacks.find((p) => p.id === currentTask.taskPackId) ?? currentState.taskPacks[0];
+      const draft = updater(currentTask, pack);
 
+      const firstEval = evaluateTaskDeterministically(draft, pack);
+      const existingChallengeIds = new Set(draft.challenges.map((c) => c.id));
+      const newChallenges = firstEval.autoChallenges.filter((ac) => !existingChallengeIds.has(ac.id));
+
+      let updatedTask: InspectionTask;
+      if (newChallenges.length > 0) {
         const finalDraft: InspectionTask = {
           ...draft,
-          challenges: mergedChallenges,
+          challenges: [...draft.challenges, ...newChallenges],
           updatedAt: new Date().toISOString(),
         };
-        const finalEval = evaluateTaskDeterministically(finalDraft, pack);
-        const updatedTask: InspectionTask = {
+        const secondEval = evaluateTaskDeterministically(finalDraft, pack);
+        updatedTask = {
           ...finalDraft,
-          evaluations: finalEval.evaluations.length ? finalEval.evaluations : evaluations,
-          workflowStatus: finalEval.workflowStatus || workflowStatus,
+          evaluations: secondEval.evaluations,
+          workflowStatus: secondEval.workflowStatus,
         };
+      } else {
+        updatedTask = {
+          ...draft,
+          updatedAt: new Date().toISOString(),
+          evaluations: firstEval.evaluations,
+          workflowStatus: firstEval.workflowStatus,
+        };
+      }
 
-        void syncTaskToFirestore(updatedTask, prev.user);
+      const nextTasks = [...currentState.tasks];
+      nextTasks[idx] = updatedTask;
+      stateRef.current = { ...currentState, tasks: nextTasks };
 
-        const nextTasks = [...prev.tasks];
-        nextTasks[idx] = updatedTask;
-        return { ...prev, tasks: nextTasks };
-      });
+      setState((prev) => ({
+        ...prev,
+        tasks: prev.tasks.map((t) => (t.id === taskId ? updatedTask : t)),
+      }));
+
+      void syncTaskToFirestore(updatedTask, currentState.user);
+      return updatedTask;
     },
     [syncTaskToFirestore]
   );
@@ -351,11 +649,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await signInWithPopup(auth, googleProvider);
   }, []);
 
+  const signInWithEmail = useCallback(async (email: string, password: string) => {
+    await signInWithEmailAndPassword(auth, email.trim(), password);
+  }, []);
+
+  const registerWithEmail = useCallback(async (displayName: string, email: string, password: string) => {
+    const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+    if (displayName.trim()) {
+      await updateProfile(cred.user, { displayName: displayName.trim() });
+    }
+  }, []);
+
   const enterDemoMode = useCallback((role: UserRole = 'worker') => {
     const profile: UserProfile =
-      role === 'reviewer'
-        ? { ...DEMO_REVIEWER, role: 'reviewer' }
-        : { ...DEMO_USER, role };
+      role === 'reviewer' ? { ...DEMO_REVIEWER, role: 'reviewer' } : { ...DEMO_USER, role };
     setState((prev) => ({ ...prev, user: profile }));
   }, []);
 
@@ -385,35 +692,50 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (auth.currentUser) {
       await signOut(auth);
     }
+    setSyncError(null);
     setState((prev) => ({ ...prev, user: null }));
   }, []);
 
-  const updateUserProfile = useCallback(async (updates: Partial<UserProfile>) => {
-    setState((prev) => {
-      if (!prev.user) return prev;
+  const updateUserProfile = useCallback(
+    async (updates: Partial<UserProfile>): Promise<{ ok: boolean; error?: string }> => {
+      const current = stateRef.current;
+      if (!current.user) return { ok: false, error: 'No active user session.' };
+
       const nextUser: UserProfile = {
-        ...prev.user,
+        ...current.user,
         ...updates,
-        role: prev.user.isDemoUser ? (updates.role ?? prev.user.role) : prev.user.role,
+        role: current.user.isDemoUser ? (updates.role ?? current.user.role) : current.user.role,
       };
+
       if (!nextUser.isDemoUser && auth.currentUser) {
-        void setDoc(
-          doc(db, 'users', auth.currentUser.uid),
-          {
-            uid: auth.currentUser.uid,
-            displayName: nextUser.displayName,
-            role: nextUser.role,
-            language: nextUser.language,
-            facility: nextUser.facility,
-            notificationsEnabled: nextUser.notificationsEnabled,
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        ).catch(() => {});
+        try {
+          await setDoc(
+            doc(db, 'users', auth.currentUser.uid),
+            {
+              uid: auth.currentUser.uid,
+              displayName: nextUser.displayName,
+              role: nextUser.role,
+              language: nextUser.language,
+              facility: nextUser.facility,
+              notificationsEnabled: nextUser.notificationsEnabled,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        } catch (err) {
+          reportSyncError('profile preferences', err);
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Failed to save preferences to Firestore.',
+          };
+        }
       }
-      return { ...prev, user: nextUser };
-    });
-  }, []);
+
+      setState((prev) => ({ ...prev, user: nextUser }));
+      return { ok: true };
+    },
+    [reportSyncError]
+  );
 
   const createTask = useCallback(
     (params: {
@@ -424,9 +746,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       title?: string;
       dataOrigin?: 'LIVE' | 'SIMULATED';
     }): InspectionTask => {
-      const pack = state.taskPacks.find((p) => p.id === params.taskPackId) ?? state.taskPacks[0];
-      const actor = state.user ?? DEMO_USER;
-      const id = `TASK-${Date.now().toString().slice(-6)}`;
+      const current = stateRef.current;
+      const pack = current.taskPacks.find((p) => p.id === params.taskPackId) ?? current.taskPacks[0];
+      const actor = current.user ?? DEMO_USER;
+      const id = makeUniqueId('TASK');
       const origin = params.dataOrigin ?? (actor.isDemoUser ? 'SIMULATED' : 'LIVE');
       const now = new Date().toISOString();
       const baseTask: InspectionTask = {
@@ -451,7 +774,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         contradictions: [],
         messages: [
           {
-            id: `MSG-${Date.now()}`,
+            id: makeUniqueId('MSG'),
             role: 'assistant',
             text: `Loaded approved task pack ${pack.code} v${pack.version}. ${pack.requirements[0].id}: ${pack.requirements[0].promptQuestion}`,
             requirementId: pack.requirements[0].id,
@@ -470,15 +793,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         evaluations: evaluated.evaluations,
         workflowStatus: evaluated.workflowStatus,
       };
+      stateRef.current = { ...current, tasks: [readyTask, ...current.tasks] };
       setState((prev) => ({
         ...prev,
         tasks: [readyTask, ...prev.tasks],
       }));
-      void syncTaskToFirestore(readyTask, state.user);
+      void syncTaskToFirestore(readyTask, current.user);
       logAudit('TASK_CREATED', `Created ${readyTask.id} (${pack.code} v${pack.version}) for ${readyTask.equipmentTag}.`, readyTask.id);
       return readyTask;
     },
-    [state.taskPacks, state.user, syncTaskToFirestore, logAudit]
+    [syncTaskToFirestore, logAudit]
   );
 
   const getTaskById = useCallback(
@@ -499,17 +823,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const addOrReplaceEvidence = useCallback(
     (taskId: string, item: EvidenceItem, replaceId?: string) => {
-      mutateTask(taskId, (t) => {
+      mutateTask(taskId, (t, pack) => {
         const updatedEvidence = t.evidence.map((ev) => {
           if (replaceId && ev.id === replaceId) {
             return { ...ev, isActive: false, supersededById: item.id };
           }
           if (!replaceId && ev.requirementId === item.requirementId && ev.isActive && ev.type === item.type) {
-            // Preserve previous evidence in immutable history!
+            // Preserve previous evidence in immutable history
             return { ...ev, isActive: false, supersededById: item.id };
           }
           return ev;
         });
+
+        const nextEvidence = [...updatedEvidence, { ...item, replacesEvidenceId: replaceId }];
+        const req = pack.requirements.find((r) => r.id === item.requirementId);
+        const requiredMediaTypes = req
+          ? req.requiredEvidenceTypes.filter((rt): rt is 'photo' | 'document' => rt === 'photo' || rt === 'document')
+          : [];
+        const allRequiredTypesPresent =
+          requiredMediaTypes.length === 0 ||
+          requiredMediaTypes.every((rt) =>
+            nextEvidence.some((ev) => ev.requirementId === item.requirementId && ev.isActive && ev.type === rt)
+          );
 
         const isNewSharp =
           item.processingStatus !== 'PROCESSING_UNAVAILABLE' &&
@@ -519,28 +854,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           item.qualityAssessment.relevantToRequirement;
 
         const updatedChallenges = t.challenges.map((ch) => {
-          if (
-            ch.requirementId === item.requirementId &&
-            ch.status === 'OPEN' &&
-            (ch.category === 'UNREADABLE_EVIDENCE' ||
-              ch.category === 'MISSING_EVIDENCE' ||
-              ch.category === 'IRRELEVANT_EVIDENCE' ||
-              ch.category === 'INSUFFICIENT_EVIDENCE') &&
-            isNewSharp
-          ) {
+          if (ch.requirementId !== item.requirementId || ch.status !== 'OPEN' || !isNewSharp) {
+            return ch;
+          }
+          if (ch.category === 'MISSING_EVIDENCE' && allRequiredTypesPresent) {
             return {
               ...ch,
               status: 'ADDRESSED' as const,
               resolvedAt: new Date().toISOString(),
-              resolutionNote: `Addressed by replacement upload ${item.id}. Previous evidence preserved in history.`,
+              resolutionNote: `Addressed by upload ${item.id} satisfying required media types.`,
             };
+          }
+          if (
+            ch.category === 'UNREADABLE_EVIDENCE' ||
+            ch.category === 'IRRELEVANT_EVIDENCE' ||
+            ch.category === 'INSUFFICIENT_EVIDENCE'
+          ) {
+            const refEv = ch.evidenceReferenceId
+              ? t.evidence.find((e) => e.id === ch.evidenceReferenceId)
+              : undefined;
+            const resolvesReferenced =
+              !ch.evidenceReferenceId ||
+              ch.evidenceReferenceId === replaceId ||
+              (refEv && refEv.type === item.type);
+            if (resolvesReferenced) {
+              return {
+                ...ch,
+                status: 'ADDRESSED' as const,
+                resolvedAt: new Date().toISOString(),
+                resolutionNote: `Addressed by replacement upload ${item.id}. Previous evidence preserved in history.`,
+              };
+            }
           }
           return ch;
         });
 
         return {
           ...t,
-          evidence: [...updatedEvidence, { ...item, replacesEvidenceId: replaceId }],
+          evidence: nextEvidence,
           challenges: updatedChallenges,
         };
       });
@@ -626,7 +977,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const generateDossier = useCallback(
     async (taskId: string): Promise<QualityDossier> => {
-      const task = state.tasks.find((t) => t.id === taskId);
+      const current = stateRef.current;
+      const task = current.tasks.find((t) => t.id === taskId);
       if (!task) throw new Error('Task not found');
 
       const summaryLines = task.evaluations
@@ -652,11 +1004,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         mode = 'DETERMINISTIC_TEMPLATE';
       }
 
-      const dossier = createDossierFromTask(task, narrative, mode);
+      const rawDossier = createDossierFromTask(task, narrative, mode);
+      let dossier = rawDossier;
+      try {
+        dossier = await sealDossierProvenance(rawDossier);
+      } catch {
+        // Leave unsealed if Web Crypto is unavailable rather than fabricating a hash
+      }
+      const updatedTask: InspectionTask = { ...task, dossierId: dossier.id, updatedAt: new Date().toISOString() };
+
       setState((prev) => {
-        const nextTasks = prev.tasks.map((t) =>
-          t.id === taskId ? { ...t, dossierId: dossier.id } : t
-        );
+        const nextTasks = prev.tasks.map((t) => (t.id === taskId ? updatedTask : t));
         const existingIdx = prev.dossiers.findIndex((d) => d.id === dossier.id);
         const nextDossiers =
           existingIdx >= 0
@@ -664,11 +1022,123 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             : [dossier, ...prev.dossiers];
         return { ...prev, tasks: nextTasks, dossiers: nextDossiers };
       });
-      logAudit('DOSSIER_GENERATED', `Generated ${dossier.dossierNumber} (${dossier.workflowStatus}).`, taskId);
+
+      void syncTaskToFirestore(updatedTask, current.user);
+      void syncDossierToFirestore(dossier, current.user, task.workerId);
+      logAudit(
+        'DOSSIER_GENERATED',
+        `Generated ${dossier.dossierNumber} (${dossier.workflowStatus}${
+          dossier.provenanceDigest ? ` · SHA-256 ${dossier.provenanceDigest.slice(0, 10)}` : ''
+        }).`,
+        taskId
+      );
       return dossier;
     },
-    [state.tasks, logAudit]
+    [syncTaskToFirestore, syncDossierToFirestore, logAudit]
   );
+
+  const syncOfflineQueue = useCallback(async (): Promise<{ synced: number; failed: number }> => {
+    if (syncingOfflineQueue || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      return { synced: 0, failed: 0 };
+    }
+    setSyncingOfflineQueue(true);
+    let synced = 0;
+    let failed = 0;
+    try {
+      const queued = await listQueuedCaptures();
+      for (const entry of queued) {
+        const taskExists = stateRef.current.tasks.some((t) => t.id === entry.taskId);
+        if (!taskExists) {
+          await removeQueuedCapture(entry.id);
+          continue;
+        }
+        try {
+          if (entry.kind === 'evidence') {
+            const p = entry.payload as QueuedEvidencePayload;
+            const analyzed = await analyzeMediaApi({
+              base64Data: p.base64Data,
+              mimeType: p.mimeType,
+              filename: p.filename,
+              requirementId: entry.requirementId,
+              requirementTitle: p.requirementTitle,
+              requirementDescription: p.requirementDescription,
+            });
+            const cacheTag = analyzed.cacheHit ? ' · cached duplicate' : '';
+            addOrReplaceEvidence(
+              entry.taskId,
+              {
+                id: makeUniqueId('EV'),
+                taskId: entry.taskId,
+                requirementId: entry.requirementId,
+                type: p.mimeType === 'application/pdf' ? 'document' : 'photo',
+                filename: p.filename,
+                mimeType: p.mimeType,
+                fileSizeBytes: p.fileSizeBytes,
+                previewUrl: p.dataUrl,
+                uploadedAt: new Date().toISOString(),
+                processingStatus: 'PROCESSED',
+                aiDescription: analyzed.result.aiDescription,
+                qualityAssessment: {
+                  blurStatus: analyzed.result.blurStatus,
+                  visibility: analyzed.result.visibility,
+                  lighting: analyzed.result.lighting,
+                  targetObjectVisible: analyzed.result.targetObjectVisible,
+                  relevantToRequirement: analyzed.result.relevantToRequirement,
+                  extractedText: analyzed.result.extractedText,
+                  visualSummary: analyzed.result.visualSummary,
+                  limitations: analyzed.result.limitations,
+                },
+                sourceReference: `Synced offline capture (Gemini Live Vision${cacheTag})${p.precheckNote ? ` · ${p.precheckNote}` : ''}`,
+                isActive: true,
+                dataOrigin: 'LIVE',
+                contentSha256: p.contentSha256,
+              },
+              p.evidenceId
+            );
+          } else {
+            const p = entry.payload as QueuedVoicePayload;
+            const interpreted = await interpretSpeechApi({
+              transcript: p.rawTranscript,
+              language: p.language,
+              requirementId: entry.requirementId,
+              requirementTitle: p.requirementTitle,
+              requirementDescription: p.requirementDescription,
+              allowLocalFallback: true,
+            });
+            addVoiceRecord(entry.taskId, {
+              id: makeUniqueId('V'),
+              taskId: entry.taskId,
+              requirementId: entry.requirementId,
+              language: p.language as SupportedLanguage,
+              detectedLanguage: interpreted.result.detectedLanguage,
+              rawTranscript: p.rawTranscript,
+              observations: interpreted.result.observations.map((o) => ({
+                ...o,
+                id: makeUniqueId('OBS'),
+                requirementId: entry.requirementId,
+              })),
+              uncertainSpeechDetected: interpreted.result.uncertainSpeechDetected,
+              clarificationPrompt: interpreted.result.clarificationPrompt,
+              processingMode: interpreted.processingMode,
+              timestamp: new Date().toISOString(),
+              dataOrigin: 'LIVE',
+            });
+          }
+          await removeQueuedCapture(entry.id);
+          synced += 1;
+        } catch {
+          failed += 1;
+        }
+      }
+      if (synced > 0) {
+        logAudit('OFFLINE_QUEUE_SYNCED', `Synced ${synced} queued capture(s) (${failed} remaining).`);
+      }
+      return { synced, failed };
+    } finally {
+      await refreshOfflineQueue();
+      setSyncingOfflineQueue(false);
+    }
+  }, [syncingOfflineQueue, addOrReplaceEvidence, addVoiceRecord, logAudit, refreshOfflineQueue]);
 
   const addReviewerAction = useCallback(
     (params: {
@@ -677,7 +1147,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       action: ReviewComment['action'];
       targetId?: string;
     }): { ok: boolean; error?: string } => {
-      const actor = state.user;
+      const current = stateRef.current;
+      const actor = current.user;
       if (!actor || !['reviewer', 'supervisor', 'admin'].includes(actor.role)) {
         return {
           ok: false,
@@ -685,7 +1156,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         };
       }
       const reviewEntry: ReviewComment = {
-        id: `RC-${Date.now()}`,
+        id: makeUniqueId('RC'),
         authorId: actor.uid,
         authorName: actor.displayName,
         authorRole: actor.role,
@@ -694,13 +1165,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         targetId: params.targetId,
         timestamp: new Date().toISOString(),
       };
-      mutateTask(params.taskId, (t) => {
+
+      const updatedTask = mutateTask(params.taskId, (t) => {
         let challenges = t.challenges;
         let contradictions = t.contradictions;
 
         if (params.action === 'RESOLVE_CHALLENGE' && params.targetId) {
+          const exactTargetId = params.targetId;
+          const matchedChallenge = challenges.find((ch) => ch.id === exactTargetId);
+
           challenges = challenges.map((ch) =>
-            ch.id === params.targetId
+            ch.id === exactTargetId || ch.id === `CH-${exactTargetId}`
               ? {
                   ...ch,
                   status: 'DISMISSED_BY_REVIEWER' as const,
@@ -709,18 +1184,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 }
               : ch
           );
-          contradictions = contradictions.map((ct) =>
-            params.targetId?.includes(ct.id) || ct.id === params.targetId
+
+          // Exact ID match only (no fragile substring match): match ct.id directly or its linked CH-<ct.id> challenge
+          contradictions = contradictions.map((ct) => {
+            const directMatch = ct.id === exactTargetId;
+            const linkedChallengeMatch = Boolean(
+              matchedChallenge &&
+                matchedChallenge.category === 'CONFLICTING_EVIDENCE' &&
+                (matchedChallenge.id === `CH-${ct.id}` ||
+                  (matchedChallenge.requirementId === ct.requirementId &&
+                    matchedChallenge.evidenceReferenceId &&
+                    matchedChallenge.evidenceReferenceId === ct.evidenceId))
+            );
+            return directMatch || linkedChallengeMatch
               ? {
                   ...ct,
                   status: 'RESOLVED_BY_REVIEWER' as const,
                   resolutionNote: `${actor.displayName}: ${params.comment}`,
                 }
-              : ct
-          );
+              : ct;
+          });
         } else if (params.action === 'MAINTAIN_CHALLENGE' && params.targetId) {
           challenges = challenges.map((ch) =>
             ch.id === params.targetId ? { ...ch, status: 'ESCALATED' as const } : ch
+          );
+          contradictions = contradictions.map((ct) =>
+            ct.id === params.targetId || `CH-${ct.id}` === params.targetId
+              ? { ...ct, status: 'ESCALATED_TO_REVIEWER' as const }
+              : ct
           );
         }
 
@@ -734,30 +1225,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         };
       });
 
-      // Mirror reviewer updates into matching dossier
-      setState((prev) => ({
-        ...prev,
-        dossiers: prev.dossiers.map((d) =>
-          d.taskId === params.taskId
-            ? {
-                ...d,
-                reviewerComments: [...d.reviewerComments, reviewEntry],
-                reviewedBy: params.action === 'MARK_REVIEWED' ? actor.displayName : d.reviewedBy,
-                reviewedAt: params.action === 'MARK_REVIEWED' ? new Date().toISOString() : d.reviewedAt,
-              }
-            : d
-        ),
-      }));
+      const updatedDossiers = current.dossiers.map((d) =>
+        d.taskId === params.taskId
+          ? {
+              ...d,
+              workflowStatus: updatedTask?.workflowStatus ?? d.workflowStatus,
+              challenges: updatedTask?.challenges ?? d.challenges,
+              contradictions: updatedTask?.contradictions ?? d.contradictions,
+              reviewerComments: [...d.reviewerComments, reviewEntry],
+              reviewedBy: params.action === 'MARK_REVIEWED' ? actor.displayName : d.reviewedBy,
+              reviewedAt: params.action === 'MARK_REVIEWED' ? new Date().toISOString() : d.reviewedAt,
+            }
+          : d
+      );
+
+      setState((prev) => ({ ...prev, dossiers: updatedDossiers }));
+
+      const matchingDossier = updatedDossiers.find((d) => d.taskId === params.taskId);
+      if (matchingDossier) {
+        void syncDossierToFirestore(matchingDossier, current.user, updatedTask?.workerId);
+      }
 
       logAudit(`REVIEWER_${params.action}`, `${actor.displayName}: ${params.comment}`, params.taskId);
       return { ok: true };
     },
-    [state.user, mutateTask, logAudit]
+    [mutateTask, syncDossierToFirestore, logAudit]
   );
 
   const saveTaskPack = useCallback(
     (pack: TaskPack): { ok: boolean; error?: string } => {
-      const actor = state.user;
+      const current = stateRef.current;
+      const actor = current.user;
       if (!actor || actor.role !== 'admin') {
         return {
           ok: false,
@@ -771,10 +1269,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           : [pack, ...prev.taskPacks];
         return { ...prev, taskPacks: nextPacks };
       });
+      void syncTaskPackToFirestore(pack, actor);
       logAudit('TASK_PACK_SAVED', `Saved ${pack.code} v${pack.version} (active: ${pack.active}).`);
       return { ok: true };
     },
-    [state.user, logAudit]
+    [syncTaskPackToFirestore, logAudit]
   );
 
   const resetDemoData = useCallback(() => {
@@ -783,13 +1282,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       createDossierFromTask(freshTasks[0]),
       createDossierFromTask(freshTasks[1]),
     ];
-    setState((prev) => ({
-      ...prev,
-      taskPacks: INITIAL_TASK_PACKS,
-      tasks: freshTasks,
-      dossiers: freshDossiers,
-      auditLogs: INITIAL_AUDIT_LOGS,
-    }));
+    setState((prev) => {
+      // Preserve any LIVE Firestore records when resetting local demo data
+      const liveTasks = prev.tasks.filter((t) => t.dataOrigin === 'LIVE');
+      const liveDossiers = prev.dossiers.filter((d) => d.dataOrigin === 'LIVE');
+      const liveAudits = prev.auditLogs.filter((a) => a.dataOrigin === 'LIVE');
+      const customLivePacks = prev.taskPacks.filter((p) => !p.isDemonstrationPack);
+
+      return {
+        ...prev,
+        taskPacks: [...customLivePacks, ...INITIAL_TASK_PACKS],
+        tasks: [...liveTasks, ...freshTasks],
+        dossiers: [...liveDossiers, ...freshDossiers],
+        auditLogs: [...liveAudits, ...INITIAL_AUDIT_LOGS],
+      };
+    });
   }, []);
 
   const value = useMemo<AppContextValue>(
@@ -798,11 +1305,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       authReady,
       isDemoMode,
       health,
+      syncError,
+      clearSyncError,
+      isOnline,
+      offlineQueueCount,
+      syncingOfflineQueue,
+      refreshOfflineQueue,
+      syncOfflineQueue,
       taskPacks: state.taskPacks,
       tasks: state.tasks,
       dossiers: state.dossiers,
       auditLogs: state.auditLogs,
       signInWithGoogle,
+      signInWithEmail,
+      registerWithEmail,
       enterDemoMode,
       switchDemoRole,
       logout,
@@ -828,7 +1344,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       authReady,
       isDemoMode,
       health,
+      syncError,
+      clearSyncError,
+      isOnline,
+      offlineQueueCount,
+      syncingOfflineQueue,
+      refreshOfflineQueue,
+      syncOfflineQueue,
       signInWithGoogle,
+      signInWithEmail,
+      registerWithEmail,
       enterDemoMode,
       switchDemoRole,
       logout,

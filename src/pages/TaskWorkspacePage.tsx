@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -30,9 +30,17 @@ import {
   interpretSpeechApi,
   transcribeAudioApi,
 } from '../lib/apiClient.ts';
+import { computeSha256Hex, precheckAndCompressImage } from '../lib/imagePrecheck.ts';
+import { enqueueCapture } from '../lib/offlineQueue.ts';
 import { DEMO_ASSETS } from '../shared/demoData.ts';
 import type { EvidenceItem, SupportedLanguage, VoiceRecord } from '../shared/types.ts';
-import { DOSSIER_DISCLAIMER, OUT_OF_AUTHORITY_RESPONSE, detectOutOfAuthorityRequest } from '../shared/verificationEngine.ts';
+import {
+  DOSSIER_DISCLAIMER,
+  OUT_OF_AUTHORITY_RESPONSE,
+  detectOutOfAuthorityRequest,
+  isConfirmationRequirement,
+  makeUniqueId,
+} from '../shared/verificationEngine.ts';
 
 export function TaskWorkspacePage() {
   const { id } = useParams();
@@ -49,6 +57,7 @@ export function TaskWorkspacePage() {
     generateDossier,
     logAudit,
     health,
+    refreshOfflineQueue,
   } = useApp();
 
   const task = id ? getTaskById(id) : undefined;
@@ -60,10 +69,19 @@ export function TaskWorkspacePage() {
   const [busyVoice, setBusyVoice] = useState(false);
   const [busyMedia, setBusyMedia] = useState(false);
   const [busyDossier, setBusyDossier] = useState(false);
+  const [busyChat, setBusyChat] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [show3D, setShow3D] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'info' | 'warn' | 'error'; text: string } | null>(null);
   const [lastAudioUrl, setLastAudioUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (task?.language) {
+      setLanguage(task.language);
+    }
+    setTranscriptInput('');
+    setFeedback(null);
+  }, [task?.id, task?.language]);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -182,6 +200,54 @@ export function TaskWorkspacePage() {
 
     setBusyVoice(true);
     try {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const voiceId = makeUniqueId('V');
+        await enqueueCapture({
+          id: makeUniqueId('Q-VOICE'),
+          taskId: task.id,
+          requirementId: currentReq.id,
+          kind: 'voice',
+          createdAt: new Date().toISOString(),
+          payload: {
+            voiceId,
+            language,
+            rawTranscript: text,
+            requirementTitle: currentReq.title,
+            requirementDescription: currentReq.description,
+          },
+        });
+        await refreshOfflineQueue();
+        addVoiceRecord(task.id, {
+          id: voiceId,
+          taskId: task.id,
+          requirementId: currentReq.id,
+          language,
+          rawTranscript: text,
+          observations: [
+            {
+              id: `OBS-${voiceId}-1`,
+              description: text,
+              source: 'voice',
+              status: 'needs_clarification',
+              technicalTerms: [],
+              uncertainTerms: ['offline_pending_interpretation'],
+              requirementId: currentReq.id,
+            },
+          ],
+          uncertainSpeechDetected: true,
+          clarificationPrompt: 'Saved offline — queued for live interpretation when connectivity returns.',
+          processingMode: 'PROCESSING_UNAVAILABLE',
+          timestamp: new Date().toISOString(),
+          dataOrigin: 'LIVE',
+        });
+        setFeedback({
+          kind: 'warn',
+          text: 'Offline — observation saved locally and queued for processing when reconnected.',
+        });
+        setTranscriptInput('');
+        return;
+      }
+
       const interpreted = await interpretSpeechApi({
         transcript: text,
         language,
@@ -191,7 +257,7 @@ export function TaskWorkspacePage() {
         allowLocalFallback: true,
       });
 
-      const voiceId = `V-${Date.now().toString().slice(-4)}`;
+      const voiceId = makeUniqueId('V');
       const record: VoiceRecord = {
         id: voiceId,
         taskId: task.id,
@@ -271,7 +337,7 @@ export function TaskWorkspacePage() {
       });
 
       if (cmp.result.hasContradiction) {
-        const ctId = `CT-${Date.now().toString().slice(-4)}-${currentReq.id}`;
+        const ctId = `${makeUniqueId('CT')}-${currentReq.id}`;
         addContradiction(task.id, {
           id: ctId,
           taskId: task.id,
@@ -312,61 +378,75 @@ export function TaskWorkspacePage() {
     }
     setBusyMedia(true);
     setFeedback(null);
-    const evId = `EV-${Date.now().toString().slice(-4)}`;
+    const evId = makeUniqueId('EV');
     try {
-      const base64Data = await fileToBase64(file);
-      const dataUrl = `data:${file.type};base64,${base64Data}`;
+      const isPdf = file.type === 'application/pdf';
+      let base64Data: string;
+      let dataUrl: string;
+      let uploadMime = file.type || 'image/jpeg';
+      let uploadSize = file.size;
+      let precheckNote = '';
+      let contentHash = '';
+
+      if (isPdf) {
+        const buf = await file.arrayBuffer();
+        contentHash = await computeSha256Hex(buf);
+        base64Data = await fileToBase64(file);
+        dataUrl = '';
+      } else {
+        const pre = await precheckAndCompressImage(file);
+        base64Data = pre.base64Data;
+        dataUrl = pre.dataUrl;
+        uploadMime = pre.mimeType;
+        uploadSize = pre.compressedSizeBytes;
+        contentHash = pre.sha256;
+        const parts: string[] = [];
+        if (pre.wasCompressed) {
+          parts.push(`compressed ${Math.round(pre.originalSizeBytes / 1024)}KB → ${Math.round(pre.compressedSizeBytes / 1024)}KB`);
+        }
+        parts.push(`pre-check: ${pre.estimatedBlur} (sharpness ${pre.blurScore}), ${pre.estimatedLighting}`);
+        if (contentHash) parts.push(`SHA-256 ${contentHash.slice(0, 10)}`);
+        precheckNote = parts.join(' · ');
+      }
 
       let item: EvidenceItem;
-      try {
-        const analyzed = await analyzeMediaApi({
-          base64Data,
-          mimeType: file.type || 'image/jpeg',
-          filename: file.name,
-          requirementId: currentReq.id,
-          requirementTitle: currentReq.title,
-          requirementDescription: currentReq.description,
-        });
-        item = {
-          id: evId,
+      const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (isOffline) {
+        const queuedOk = await enqueueCapture({
+          id: makeUniqueId('Q-EV'),
           taskId: task.id,
           requirementId: currentReq.id,
-          type: file.type === 'application/pdf' ? 'document' : 'photo',
-          filename: file.name,
-          mimeType: file.type || 'image/jpeg',
-          fileSizeBytes: file.size,
-          previewUrl: file.type === 'application/pdf' ? '' : dataUrl,
-          uploadedAt: new Date().toISOString(),
-          processingStatus: 'PROCESSED',
-          aiDescription: analyzed.result.aiDescription,
-          qualityAssessment: {
-            blurStatus: analyzed.result.blurStatus,
-            visibility: analyzed.result.visibility,
-            lighting: analyzed.result.lighting,
-            targetObjectVisible: analyzed.result.targetObjectVisible,
-            relevantToRequirement: analyzed.result.relevantToRequirement,
-            extractedText: analyzed.result.extractedText,
-            visualSummary: analyzed.result.visualSummary,
-            limitations: analyzed.result.limitations,
+          kind: 'evidence',
+          createdAt: new Date().toISOString(),
+          payload: {
+            evidenceId: evId,
+            filename: file.name,
+            mimeType: uploadMime,
+            fileSizeBytes: uploadSize,
+            base64Data,
+            dataUrl,
+            requirementTitle: currentReq.title,
+            requirementDescription: currentReq.description,
+            replaceId,
+            precheckNote: precheckNote || undefined,
+            contentSha256: contentHash || undefined,
           },
-          sourceReference: replaceId ? `Replacement for ${replaceId} (Gemini Live Vision)` : 'Live Upload (Gemini Live Vision)',
-          isActive: true,
-          dataOrigin: 'LIVE',
-        };
-      } catch (apiErr) {
-        // Reliability requirement: preserve evidence with PROCESSING_UNAVAILABLE rather than fabricating an assessment!
+        });
+        if (queuedOk) {
+          await refreshOfflineQueue();
+        }
         item = {
           id: evId,
           taskId: task.id,
           requirementId: currentReq.id,
-          type: file.type === 'application/pdf' ? 'document' : 'photo',
+          type: isPdf ? 'document' : 'photo',
           filename: file.name,
-          mimeType: file.type || 'image/jpeg',
-          fileSizeBytes: file.size,
-          previewUrl: file.type === 'application/pdf' ? '' : dataUrl,
+          mimeType: uploadMime,
+          fileSizeBytes: uploadSize,
+          previewUrl: dataUrl,
           uploadedAt: new Date().toISOString(),
           processingStatus: 'PROCESSING_UNAVAILABLE',
-          aiDescription: 'Evidence preserved safely. Automated image analysis was unavailable.',
+          aiDescription: 'Saved offline. Queued in IndexedDB for automated analysis once connectivity returns.',
           qualityAssessment: {
             blurStatus: 'NOT_APPLICABLE',
             visibility: 'NOT_APPLICABLE',
@@ -374,17 +454,104 @@ export function TaskWorkspacePage() {
             targetObjectVisible: false,
             relevantToRequirement: true,
             extractedText: [],
-            visualSummary: 'Automated assessment unavailable — retry or route to manual review.',
-            limitations: [apiErr instanceof Error ? apiErr.message : 'Vision API unavailable.'],
+            visualSummary: 'Pending network sync for automated clarity assessment.',
+            limitations: [
+              'Captured while offline — queued locally in IndexedDB.',
+              ...(precheckNote ? [precheckNote] : []),
+            ],
           },
-          sourceReference: 'Preserved upload — PROCESSING_UNAVAILABLE',
+          sourceReference: `Queued offline (${queuedOk ? 'IndexedDB' : 'session-only'})${contentHash ? ` · SHA-256 ${contentHash.slice(0, 10)}` : ''}`,
           isActive: true,
           dataOrigin: 'LIVE',
+          contentSha256: contentHash || undefined,
         };
         setFeedback({
           kind: 'warn',
-          text: 'Your evidence was preserved safely, but automated vision processing is currently unavailable (marked PROCESSING_UNAVAILABLE).',
+          text: queuedOk
+            ? 'Offline — file preserved locally and queued for automated vision analysis when reconnected.'
+            : 'Offline — IndexedDB unavailable, preserved in active session only.',
         });
+      } else {
+        try {
+          const analyzed = await analyzeMediaApi({
+            base64Data,
+            mimeType: uploadMime,
+            filename: file.name,
+            requirementId: currentReq.id,
+            requirementTitle: currentReq.title,
+            requirementDescription: currentReq.description,
+          });
+          const cacheTag = analyzed.cacheHit ? ' · cached duplicate' : '';
+          item = {
+            id: evId,
+            taskId: task.id,
+            requirementId: currentReq.id,
+            type: isPdf ? 'document' : 'photo',
+            filename: file.name,
+            mimeType: uploadMime,
+            fileSizeBytes: uploadSize,
+            previewUrl: dataUrl,
+            uploadedAt: new Date().toISOString(),
+            processingStatus: 'PROCESSED',
+            aiDescription: analyzed.result.aiDescription,
+            qualityAssessment: {
+              blurStatus: analyzed.result.blurStatus,
+              visibility: analyzed.result.visibility,
+              lighting: analyzed.result.lighting,
+              targetObjectVisible: analyzed.result.targetObjectVisible,
+              relevantToRequirement: analyzed.result.relevantToRequirement,
+              extractedText: analyzed.result.extractedText,
+              visualSummary: analyzed.result.visualSummary,
+              limitations: analyzed.result.limitations,
+            },
+            sourceReference: `${replaceId ? `Replacement for ${replaceId}` : 'Live Upload'} (Gemini Live Vision${cacheTag})${precheckNote ? ` · ${precheckNote}` : ''}`,
+            isActive: true,
+            dataOrigin: 'LIVE',
+            contentSha256: analyzed.sha256 || contentHash || undefined,
+          };
+          if (precheckNote) {
+            setFeedback({
+              kind: 'info',
+              text: `Image processed (${precheckNote}${analyzed.cacheHit ? ' · reused cached vision analysis' : ''}).`,
+            });
+          }
+        } catch (apiErr) {
+          // Reliability requirement: preserve evidence with PROCESSING_UNAVAILABLE rather than fabricating an assessment!
+          item = {
+            id: evId,
+            taskId: task.id,
+            requirementId: currentReq.id,
+            type: isPdf ? 'document' : 'photo',
+            filename: file.name,
+            mimeType: uploadMime,
+            fileSizeBytes: uploadSize,
+            previewUrl: dataUrl,
+            uploadedAt: new Date().toISOString(),
+            processingStatus: 'PROCESSING_UNAVAILABLE',
+            aiDescription: 'Evidence preserved safely. Automated image analysis was unavailable.',
+            qualityAssessment: {
+              blurStatus: 'NOT_APPLICABLE',
+              visibility: 'NOT_APPLICABLE',
+              lighting: 'NOT_APPLICABLE',
+              targetObjectVisible: false,
+              relevantToRequirement: true,
+              extractedText: [],
+              visualSummary: 'Automated assessment unavailable — retry or route to manual review.',
+              limitations: [
+                apiErr instanceof Error ? apiErr.message : 'Vision API unavailable.',
+                ...(precheckNote ? [precheckNote] : []),
+              ],
+            },
+            sourceReference: `Preserved upload — PROCESSING_UNAVAILABLE${contentHash ? ` · SHA-256 ${contentHash.slice(0, 10)}` : ''}`,
+            isActive: true,
+            dataOrigin: 'LIVE',
+            contentSha256: contentHash || undefined,
+          };
+          setFeedback({
+            kind: 'warn',
+            text: 'Your evidence was preserved safely, but automated vision processing is currently unavailable (marked PROCESSING_UNAVAILABLE).',
+          });
+        }
       }
 
       addOrReplaceEvidence(task.id, item, replaceId);
@@ -396,7 +563,7 @@ export function TaskWorkspacePage() {
         item.processingStatus === 'PROCESSING_UNAVAILABLE';
 
       addMessage(task.id, {
-        id: `MSG-${Date.now()}-EV`,
+        id: makeUniqueId('MSG'),
         role: 'assistant',
         text: challengeRaised
           ? `Evidence ${item.id} (${item.filename}) requires attention: ${item.aiDescription} Previous evidence remains in immutable history.`
@@ -459,7 +626,7 @@ export function TaskWorkspacePage() {
       },
     }[kind];
 
-    const evId = `EV-${Date.now().toString().slice(-4)}`;
+    const evId = makeUniqueId('EV');
     const prevActive = activeReqEvidence[0]?.id;
 
     try {
@@ -582,31 +749,45 @@ export function TaskWorkspacePage() {
   const handleChatSend = async (e: React.FormEvent) => {
     e.preventDefault();
     const text = chatInput.trim();
-    if (!text) return;
+    if (!text || busyChat) return;
     setChatInput('');
+    setBusyChat(true);
     addMessage(task.id, {
-      id: `MSG-${Date.now()}-Q`,
+      id: makeUniqueId('MSG'),
       role: 'worker',
       text,
       requirementId: currentReq.id,
       timestamp: new Date().toISOString(),
     });
-    const res = await copilotRespondApi({
-      message: text,
-      taskCode: task.taskCode,
-      currentRequirement: `${currentReq.id}: ${currentReq.title}`,
-      workflowStatus: task.workflowStatus,
-    });
-    addMessage(task.id, {
-      id: `MSG-${Date.now()}-AR`,
-      role: 'assistant',
-      text: res.reply,
-      requirementId: currentReq.id,
-      timestamp: new Date().toISOString(),
-      kind: res.refused ? 'refusal' : 'prompt',
-    });
-    if (res.refused) {
-      logAudit('OUT_OF_AUTHORITY_REFUSED', `Intercepted request: "${text}"`, task.id);
+    try {
+      const res = await copilotRespondApi({
+        message: text,
+        taskCode: task.taskCode,
+        currentRequirement: `${currentReq.id}: ${currentReq.title}`,
+        workflowStatus: task.workflowStatus,
+      });
+      addMessage(task.id, {
+        id: makeUniqueId('MSG'),
+        role: 'assistant',
+        text: res.reply,
+        requirementId: currentReq.id,
+        timestamp: new Date().toISOString(),
+        kind: res.refused ? 'refusal' : 'prompt',
+      });
+      if (res.refused) {
+        logAudit('OUT_OF_AUTHORITY_REFUSED', `Intercepted request: "${text}"`, task.id);
+      }
+    } catch (err) {
+      addMessage(task.id, {
+        id: makeUniqueId('MSG'),
+        role: 'assistant',
+        text: err instanceof Error ? err.message : 'Unable to reach copilot service right now. Please retry.',
+        requirementId: currentReq.id,
+        timestamp: new Date().toISOString(),
+        kind: 'challenge',
+      });
+    } finally {
+      setBusyChat(false);
     }
   };
 
@@ -767,8 +948,8 @@ export function TaskWorkspacePage() {
             <h2 className="mt-1.5 text-lg font-semibold text-[#14181D]">{currentReq.title}</h2>
             <p className="mt-2 text-sm text-[#464E59] leading-relaxed">{currentReq.promptQuestion}</p>
 
-            {/* R05 Worker Confirmation Gate */}
-            {currentReq.id === 'R05' ? (
+            {/* Confirmation Gate driven by TaskPack validationRules */}
+            {isConfirmationRequirement(currentReq.id, pack) ? (
               <div className="mt-5 pt-4 border-t border-[#E2E5E9]">
                 <p className="text-xs text-[#464E59] leading-relaxed mb-4">
                   {DOSSIER_DISCLAIMER}
@@ -997,7 +1178,13 @@ export function TaskWorkspacePage() {
                   </div>
                   {historicalReqEvidence.map((ev) => (
                     <div key={ev.id} className="flex items-center gap-3 p-2.5 bg-[#FAFAFB] border border-[#EEF0F2] rounded">
-                      <SafeImage src={ev.previewUrl} alt={ev.filename} className="w-12 h-10 object-cover rounded shrink-0" />
+                      {ev.type === 'document' ? (
+                        <div className="w-12 h-10 bg-[#EEF0F2] rounded flex items-center justify-center shrink-0">
+                          <FileText className="w-4 h-4 text-[#464E59]" />
+                        </div>
+                      ) : (
+                        <SafeImage src={ev.previewUrl} alt={ev.filename} className="w-12 h-10 object-cover rounded shrink-0" />
+                      )}
                       <div className="min-w-0 text-[11px]">
                         <div className="font-mono text-[#464E59] truncate">
                           {ev.id} · Superseded by {ev.supersededById}
@@ -1118,15 +1305,17 @@ export function TaskWorkspacePage() {
               <input
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
+                disabled={busyChat}
                 placeholder="Ask a checklist question…"
-                className="flex-1 px-3 py-2 text-xs border border-[#CFD4DC] rounded-md focus:outline-none focus:ring-1 focus:ring-[#EA580C]"
+                className="flex-1 px-3 py-2 text-xs border border-[#CFD4DC] rounded-md focus:outline-none focus:ring-1 focus:ring-[#EA580C] disabled:bg-[#F6F7F8]"
               />
               <button
                 type="submit"
-                className="p-2 text-white bg-[#14181D] rounded-md hover:bg-[#2F353D]"
+                disabled={busyChat || !chatInput.trim()}
+                className="p-2 text-white bg-[#14181D] rounded-md hover:bg-[#2F353D] disabled:opacity-50"
                 aria-label="Send message"
               >
-                <Send className="w-3.5 h-3.5" />
+                {busyChat ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
               </button>
             </form>
           </div>

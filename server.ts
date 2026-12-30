@@ -5,7 +5,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
-import { formatGeminiError, isGeminiConfigured } from './server/aiClient.ts';
+import { formatGeminiError, getAiTelemetrySnapshot, isGeminiConfigured } from './server/aiClient.ts';
+import { requireAuthAndRateLimit } from './server/authAndRateLimit.ts';
 import {
   interpretSpeechTranscript,
   simulateSpeechInterpretation,
@@ -29,6 +30,22 @@ const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '20mb' }));
 
+// Return clean JSON errors for malformed JSON or oversized payloads
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err && typeof err === 'object' && 'type' in err) {
+    const typed = err as { type?: string };
+    if (typed.type === 'entity.too.large') {
+      res.status(413).json({ error: 'Uploaded payload exceeds the 20 MB server limit.', code: 'PAYLOAD_TOO_LARGE' });
+      return;
+    }
+    if (typed.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Malformed JSON request body.', code: 'INVALID_JSON' });
+      return;
+    }
+  }
+  next(err);
+});
+
 // Security headers (iframe-safe)
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -49,6 +66,11 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+// Server-session AI telemetry endpoint (no prompts, PII, or secrets)
+app.get('/api/metrics', requireAuthAndRateLimit, (_req, res) => {
+  res.json(getAiTelemetrySnapshot());
+});
+
 // 1. Speech transcription endpoint
 const TranscribeBodySchema = z.object({
   base64Audio: z.string().min(20).max(16_000_000),
@@ -56,7 +78,7 @@ const TranscribeBodySchema = z.object({
   languageHint: z.string().max(20).optional(),
 });
 
-app.post('/api/speech/transcribe', async (req, res) => {
+app.post('/api/speech/transcribe', requireAuthAndRateLimit, async (req, res) => {
   const parsed = TranscribeBodySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid audio payload.' });
@@ -85,7 +107,7 @@ const InterpretBodySchema = z.object({
   allowLocalFallback: z.boolean().optional(),
 });
 
-app.post('/api/speech/interpret', async (req, res) => {
+app.post('/api/speech/interpret', requireAuthAndRateLimit, async (req, res) => {
   const parsed = InterpretBodySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid transcript payload.' });
@@ -126,7 +148,7 @@ const VisionBodySchema = z.object({
   requirementDescription: z.string().max(1000).default(''),
 });
 
-app.post('/api/vision/analyze', async (req, res) => {
+app.post('/api/vision/analyze', requireAuthAndRateLimit, async (req, res) => {
   const parsed = VisionBodySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid media upload payload.' });
@@ -156,7 +178,7 @@ const CompareBodySchema = z.object({
   allowLocalFallback: z.boolean().optional(),
 });
 
-app.post('/api/challenge/compare', async (req, res) => {
+app.post('/api/challenge/compare', requireAuthAndRateLimit, async (req, res) => {
   const parsed = CompareBodySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid comparison payload.' });
@@ -196,7 +218,7 @@ const NarrativeBodySchema = z.object({
   unresolvedContradictions: z.number().int().min(0).max(500),
 });
 
-app.post('/api/dossier/narrative', async (req, res) => {
+app.post('/api/dossier/narrative', requireAuthAndRateLimit, async (req, res) => {
   const parsed = NarrativeBodySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid dossier narrative payload.' });
@@ -221,7 +243,7 @@ const CopilotBodySchema = z.object({
   workflowStatus: z.string().max(60).default('INCOMPLETE'),
 });
 
-app.post('/api/assistant/respond', async (req, res) => {
+app.post('/api/assistant/respond', requireAuthAndRateLimit, async (req, res) => {
   const parsed = CopilotBodySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid message payload.' });
